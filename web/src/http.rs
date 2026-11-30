@@ -48,13 +48,17 @@ pub struct Conn {
 }
 
 /// 与桌面版（`client/src-tauri/tauri.conf.json`）相同的内容安全策略；`connect-src 'self'` 包括同源的 WebSocket
-const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn router(app: Arc<App>, root: &Path) -> Router {
     Router::new()
         .route("/ws", get(console::upgrade))
+        .route("/login", get(auth::login_page).post(auth::login_submit))
+        .route("/login.css", get(auth::login_css))
+        .route("/login.js", get(auth::login_js))
+        .route("/logout", get(auth::logout).post(auth::logout))
         .fallback_service(ServeDir::new(root))
         .layer(middleware::from_fn_with_state(app.clone(), auth::check))
         .layer(middleware::from_fn(headers))

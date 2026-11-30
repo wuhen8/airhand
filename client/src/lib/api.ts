@@ -143,6 +143,8 @@ export interface AppInfo {
   lang: Lang;
   /** 配置文件（也保存着"我的设备"）的路径；网页版没有 */
   configPath?: string | null;
+  /** 网页控制台是否启用了访问密码认证 */
+  hasAuth?: boolean;
 }
 
 /** 更新通道（与 Rust 的 update::Channel 对应）：正式版（默认）/ 也升级到预发布版（-rc.N） */

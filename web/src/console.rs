@@ -70,6 +70,7 @@ async fn run(socket: WebSocket, app: Arc<App>, peer: SocketAddr) {
             "pinned": app.link.pinned(),
             // 被控端看到的控制端名称
             "hostname": app.link.name,
+            "hasAuth": app.auth.is_some(),
         }),
         report: None,
         clipboard: None,

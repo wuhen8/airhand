@@ -14,7 +14,7 @@
 //!   所在的目录（`controller-key.txt`）；都没有设置时只记在内存里，重启后配对过的电脑要重新配对
 //! * `AIRHAND_NAME`            被控端托盘里显示的控制端名称，默认 `Airhand Web`
 //! * `AIRHAND_WEB_LISTEN`      监听地址（TCP），默认 `0.0.0.0:8080`。同一个端口同时支持 HTTP 和 HTTPS
-//! * `AIRHAND_WEB_PASSWORD`    访问密码（浏览器弹出登录框，用户名随意）；不设置则不需要密码
+//! * `AIRHAND_WEB_PASSWORD`    访问密码（网页显示登录页面输入密码）；不设置则不需要密码
 //! * `AIRHAND_WEB_CERT` / `AIRHAND_WEB_KEY`
 //!   HTTPS 证书和私钥（PEM）。文件不存在时生成一张自签名证书写到这里；不设置则每次启动临时生成
 //! * `AIRHAND_WEB_CERT_NAMES`  自动生成证书时写入的域名 / IP，逗号分隔，默认 `localhost`

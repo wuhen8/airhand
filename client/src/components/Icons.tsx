@@ -221,6 +221,8 @@ export const IconSearch = (p: P) =>
       <path d="M16 16l4.5 4.5" />
     </>,
   );
+export const IconLogout = (p: P) =>
+  base(p, <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9" />);
 
 // 窗口按钮：细线图标（10×10），与 Windows 11 的标题栏按钮一致
 function win(children: React.ReactNode) {

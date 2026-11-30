@@ -42,6 +42,8 @@ const en: Record<MsgKey, Msg> = {
   "menu.name": "This computer",
   "menu.nameHintWeb": "The name remote computers see for this console (AIRHAND_NAME)",
   "menu.language": "Language",
+  "menu.auth": "Authorization",
+  "menu.logout": "Log Out",
   "menu.config": "Config file",
   "menu.configHint": "Settings and My devices are saved in this file",
   "menu.copy": "Copy",

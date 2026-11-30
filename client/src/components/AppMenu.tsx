@@ -10,7 +10,7 @@ import { focusActive, requestToHost } from "../lib/actions";
 import { setLang, t, useLang, useT, type Lang } from "../lib/i18n";
 import { problemText, updateProblemText } from "../lib/messages";
 import { serverStatus, useStore } from "../lib/store";
-import { IconCheck, IconChevron, IconCopy, IconKeyboard, IconRefresh, IconServer, IconSettings, IconSwap, IconWarn } from "./Icons";
+import { IconCheck, IconChevron, IconCopy, IconKeyboard, IconLogout, IconRefresh, IconServer, IconSettings, IconSwap, IconWarn } from "./Icons";
 import { Logo } from "./Logo";
 import { Popover } from "./Popover";
 
@@ -77,6 +77,24 @@ function AppMenu({ onClose }: { onClose: () => void }) {
           <span className="am-label">{t("menu.language")}</span>
           <LangSwitch />
         </div>
+        {web && app?.hasAuth && (
+          <div className="am-row">
+            <span className="am-label">{t("menu.auth")}</span>
+            <button
+              className="chip-btn"
+              onClick={async () => {
+                try {
+                  await fetch("logout", { method: "POST" });
+                } finally {
+                  location.href = "login";
+                }
+              }}
+            >
+              <IconLogout size={13} />
+              <span>{t("menu.logout")}</span>
+            </button>
+          </div>
+        )}
         {/* 设置、本机的控制码、我的设备都在这个文件里 */}
         {app?.configPath && (
           <div className="am-row am-stack" title={t("menu.configHint")}>

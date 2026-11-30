@@ -26,7 +26,7 @@ services:
       AIRHAND_SERVER_FP: ${AIRHAND_SERVER_FP:-}
       # 被控端托盘里"谁在控制"显示的名称
       AIRHAND_NAME: ${AIRHAND_NAME:-Airhand Web}
-      # 访问密码（浏览器弹出登录框，用户名随意）。留空则任何能访问这个端口的人都能使用控制台
+      # 访问密码（网页显示登录页面输入密码）。留空则任何能访问这个端口的人都能使用控制台
       AIRHAND_WEB_PASSWORD: ${AIRHAND_WEB_PASSWORD:-}
       # 自动生成 HTTPS 证书时写入的域名 / IP（逗号分隔）
       AIRHAND_WEB_CERT_NAMES: ${AIRHAND_WEB_CERT_NAMES:-localhost}
