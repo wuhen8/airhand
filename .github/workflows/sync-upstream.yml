@@ -19,6 +19,11 @@ on:
         description: "上游有已发布、但本仓库还没发的版本时，也一并打 tag 发布"
         type: boolean
         default: true
+      since:
+        description: "只发布这个时间之后上游发布的版本（ISO-8601，留空用仓库变量 SYNC_SINCE 或首次运行时间）"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -72,8 +77,24 @@ jobs:
         run: |
           # 上游发布过的版本（只认 vX.Y.Z 和 vX.Y.Z-rc.N，和 Release 工作流的规则一致）
           gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" \
-            --jq '.[] | select(.draft == false) | .tag_name' > /tmp/upstream-tags.txt
-          grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$' /tmp/upstream-tags.txt | sort -u > /tmp/tags.txt || true
+            --jq '.[] | select(.draft == false) | [.tag_name, .published_at] | @tsv' > /tmp/upstream-releases.tsv
+
+          # 起点：本工作流第一次运行时，之前的历史版本不补发（否则会把 20 多个旧版本全部重发一遍）。
+          # 起点记在仓库变量里，之后一直沿用；手动触发时可以用输入覆盖。
+          since="${{ inputs.since }}"
+          if [ -z "$since" ]; then since="${SYNC_SINCE:-}"; fi
+          if [ -z "$since" ]; then
+            since="$(gh api "repos/$GITHUB_REPOSITORY/actions/variables/SYNC_SINCE" --jq .value 2>/dev/null || true)"
+          fi
+          if [ -z "$since" ]; then
+            since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "First run: only releases published after $since will be published here."
+            echo "::notice::To change the starting point, set the repository variable SYNC_SINCE (an ISO-8601 timestamp)."
+          fi
+          echo "Publishing upstream releases published after $since."
+
+          grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\t' /tmp/upstream-releases.tsv \
+            | awk -F'\t' -v since="$since" '$2 > since { print $1 }' | sort -u > /tmp/tags.txt || true
 
           pushed=0
           while read -r tag; do
