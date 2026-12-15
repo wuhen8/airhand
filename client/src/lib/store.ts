@@ -1,14 +1,16 @@
 // 全局状态：标签（主页 / 多屏总览 / 会话）、设置页、我的设备、本机（被控端）、服务器状态等。
-// "我的设备"保存在 config.toml 里（见 actions.ts 的 saveDevices）；画面增强、本地光标、滚屏方式是这台电脑自己显示的偏好，
+// "我的设备"保存在 config.toml 里（见 actions.ts 的 saveDevices）；画面增强、本地光标、滚屏方式、悬浮条位置是这台电脑自己显示的偏好，
 // 和对方无关，存在 WebView / 浏览器的 localStorage 里；其余只在控制台打开期间有效。
 import { useCallback, useSyncExternalStore } from "react";
 import type { AppInfo, Codec, HostState, Problem, QualitySettings, SavedDevice, ServerState, UpdateStatus } from "./api";
+import type { ExtensionChoice, ResolutionDraft } from "./connection-form";
 import { fmtCode } from "./devices";
 import { ENHANCE_LEVELS, type EnhanceLevel } from "./enhance";
 import { SCROLL_STYLES, type ScrollStyle } from "./scroll-style";
 import { DEFAULT_PRESET, type PresetId } from "./presets";
-import type { RemoteSession } from "./session";
+import type { DesktopMode, RemoteSession } from "./session";
 import type { TerminalSession } from "./terminal";
+import { TOOLBAR_EDGES, type ToolbarEdge } from "./toolbar";
 
 /** 一个标签里的连接：桌面（画面）或者终端（见 terminal.ts） */
 export type Session = RemoteSession | TerminalSession;
@@ -24,12 +26,14 @@ export type SettingsSection = "general" | "host" | "server" | "updates" | "about
 
 /** 主页上"连接"里正在输入的内容（切到别的标签再回来时还在） */
 export interface Draft {
-  digits: string[];
+  code: string;
   preset: PresetId;
-  /** 配对码（对方要求配对时才显示这一栏，见 ConnectView） */
+  /** 只与当前控制码关联，不写入设备记录。 */
   pairing: string;
-  /** 最近一次连的是终端（要配对码时按回车接着开终端） */
-  terminal: boolean;
+  /** 当前选择的连接方式。 */
+  mode: DesktopMode | "terminal";
+  resolution: ResolutionDraft;
+  resolutionError: boolean;
   busy: boolean;
   /** 保存类型而不是文字：切换语言后错误提示也跟着变 */
   error: Problem | null;
@@ -40,7 +44,12 @@ export interface Recent {
   code: string;
   name: string;
   settings: QualitySettings | null;
+  mode: Draft["mode"];
+  extension?: ExtensionChoice;
 }
+
+const sessionMode = (s: Session): Draft["mode"] =>
+  s.kind === "terminal" ? "terminal" : s.mode;
 
 /**
  * 等用户确认的操作：关闭窗口会断开所有会话；更换控制码、忘掉配对过的设备、退出 Airhand 都收不回来
@@ -50,12 +59,15 @@ export type Confirm =
   | { kind: "close"; sessions: number }
   | { kind: "newCode" }
   | { kind: "forgetPaired"; n: number }
+  | { kind: "endTerminal"; n: number; session?: TerminalSession }
   | { kind: "quit" };
 
 interface State {
   /** 顺序就是标签的顺序（桌面和终端都在里面） */
   sessions: Session[];
   view: View;
+  /** 控制台最小化或网页隐藏，只影响视频，不改变选中的标签。 */
+  consoleHidden: boolean;
   /** 从哪里打开的设置（关掉设置时回去） */
   settingsFrom: View;
   settingsSection: SettingsSection;
@@ -87,6 +99,7 @@ interface State {
   update: UpdateStatus | null;
   decoders: Codec[];
   immersive: boolean;
+  toolbarEdge: ToolbarEdge;
   /** 画面增强（所有会话通用，见 enhance.ts） */
   enhance: EnhanceLevel;
   /**
@@ -102,6 +115,17 @@ const MAX_RECENT = 8;
 const ENHANCE_KEY = "airhand.enhance";
 const LOCAL_CURSOR_KEY = "airhand.localCursor";
 const SCROLL_STYLE_KEY = "airhand.scrollStyle";
+const TOOLBAR_EDGE_KEY = "airhand.toolbarEdge";
+
+/** 没设置过或无法读取时，仍然从顶部唤出。 */
+function loadToolbarEdge(): ToolbarEdge {
+  try {
+    const v = globalThis.localStorage?.getItem(TOOLBAR_EDGE_KEY);
+    return TOOLBAR_EDGES.find((edge) => edge === v) ?? "top";
+  } catch {
+    return "top";
+  }
+}
 
 /** 上次选的画面增强（读不到就是关） */
 export function loadEnhance(): EnhanceLevel {
@@ -142,10 +166,12 @@ function saveLocal(key: string, value: string) {
 }
 
 export const emptyDraft = (): Draft => ({
-  digits: Array(6).fill(""),
+  code: "",
   preset: DEFAULT_PRESET,
   pairing: "",
-  terminal: false,
+  mode: "desktop",
+  resolution: { local: true, width: "", height: "" },
+  resolutionError: false,
   busy: false,
   error: null,
 });
@@ -153,6 +179,7 @@ export const emptyDraft = (): Draft => ({
 let state: State = {
   sessions: [],
   view: "home",
+  consoleHidden: false,
   settingsFrom: "home",
   settingsSection: "general",
   draft: emptyDraft(),
@@ -169,6 +196,7 @@ let state: State = {
   update: null,
   decoders: ["h264"],
   immersive: false,
+  toolbarEdge: loadToolbarEdge(),
   enhance: loadEnhance(),
   localCursor: loadLocalCursor(),
   scrollStyle: loadScrollStyle(),
@@ -186,10 +214,10 @@ function set(patch: Partial<State>) {
   for (const l of listeners) l();
 }
 
-/** 只有正在显示的会话保持全帧率；只有当前查看的会话（不含多屏总览）播放声音 */
+/** 视频还要看窗口是否隐藏；声音、麦克风和手柄归属只跟随标签。 */
 function syncVisibility() {
   for (const s of state.sessions) {
-    s.setVisible(state.view === "grid" || state.view === s.id);
+    if (isDesktop(s)) s.setVisible(state.view === "grid" || state.view === s.id, state.consoleHidden);
     s.setForeground(state.view === s.id);
   }
 }
@@ -255,12 +283,20 @@ export const store = {
   setHost: (host: HostState) => set({ host }),
   setUpdate: (update: UpdateStatus) => set({ update }),
   setDecoders: (decoders: Codec[]) => set({ decoders }),
+  setConsoleHidden: (consoleHidden: boolean) => {
+    if (consoleHidden !== state.consoleHidden) set({ consoleHidden });
+  },
   setView: (view: View) => {
     if (view === "settings") return store.openSettings();
     const isSession = state.sessions.some((s) => s.id === view);
     set({ view: isSession || view === "grid" ? view : "home", immersive: isSession ? state.immersive : false });
   },
   setImmersive: (immersive: boolean) => set({ immersive }),
+  setToolbarEdge: (toolbarEdge: ToolbarEdge) => {
+    if (toolbarEdge === state.toolbarEdge) return;
+    saveLocal(TOOLBAR_EDGE_KEY, toolbarEdge);
+    set({ toolbarEdge });
+  },
   /** 画面增强：记下来，所有会话马上按它重画 */
   setEnhance: (enhance: EnhanceLevel) => {
     if (enhance === state.enhance) return;
@@ -305,13 +341,14 @@ export const store = {
     const ok = back === "grid" ? showGrid(state) : state.sessions.some((s) => s.id === back);
     set({ view: ok ? back : "home" });
   },
-  /** 连上了：切到这个会话的标签，主页上的连接清空（画质的选择留着） */
+  /** 连上了：清空控制码，保留画质。连续打开仅观看会话时不能自动切回控制。 */
   add: (s: Session) =>
     set({
       sessions: [...state.sessions, s],
       view: s.id,
-      draft: { ...emptyDraft(), preset: state.draft.preset },
-      recent: state.recent.filter((r) => r.code !== s.code || (r.settings === null) !== (s.kind === "terminal")),
+      draft: { ...emptyDraft(), preset: state.draft.preset, resolution: state.draft.resolution,
+        mode: isDesktop(s) && (s.viewOnly || s.extension) ? s.mode : "desktop" },
+      recent: state.recent.filter((r) => r.code !== s.code || r.mode !== sessionMode(s)),
     }),
   /** 关闭会话标签（断开连接）。和浏览器一样，关掉当前标签后显示右边的，没有就显示左边的 */
   remove: (id: string) => {
@@ -321,9 +358,10 @@ export const store = {
     s.dispose();
     const sessions = state.sessions.filter((x) => x.id !== id);
     const settings = isDesktop(s) ? s.settings : null;
+    const mode = sessionMode(s);
     const recent = [
-      { code: s.code, name: s.hostName, settings },
-      ...state.recent.filter((r) => r.code !== s.code || (r.settings === null) !== (settings === null)),
+      { code: s.code, name: s.hostName, settings, mode, extension: isDesktop(s) ? s.extension : undefined },
+      ...state.recent.filter((r) => r.code !== s.code || r.mode !== mode),
     ].slice(0, MAX_RECENT);
     let { view } = state;
     if (view === id || (view === "grid" && !sessions.some(isDesktop))) {
@@ -364,7 +402,8 @@ export function useStore<T>(select: (s: State) => T): T {
 /** 会话显示的名字：在我的设备里起过名字就用它，否则用对方的设备名，都没有就是控制码 */
 export function useSessionTitle(s: Session): string {
   const alias = useStore((st) => st.devices.find((d) => d.code === s.code)?.alias ?? null);
-  return alias || s.hostName || fmtCode(s.code);
+  const name = alias || s.hostName || fmtCode(s.code);
+  return s.kind === "terminal" && s.number !== null ? `#${s.number} · ${name}` : name;
 }
 
 /** 订阅单个会话的变化 */

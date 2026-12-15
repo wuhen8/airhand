@@ -656,6 +656,55 @@ async fn controller_service_waits_for_the_host() {
     assert!(connect(token).await.is_ok());
 }
 
+/// 设备操作走正常的加密中转，控制端等待明确的回执而不是把握手成功当作操作成功。
+#[tokio::test]
+async fn device_action_waits_for_the_host_result() {
+    use airhand_proto::handshake::{DeviceAction, SessionMode};
+    use airhand_proto::session::{DeviceActionStatus, HostMsg};
+
+    let (broker, cfg) = start().await;
+    let (mut host, id) = register(&cfg, None).await;
+    let (router, _router) = Router::start(&host.conn);
+    let gate = KnownGate(Identity::generate());
+    let key = secure::hex(gate.0.public());
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let connected = ready.clone();
+    let svc = ControllerService::start(
+        Arc::new(cfg),
+        tokio::runtime::Handle::current(),
+        Arc::new(move |s| {
+            if matches!(s, airhand_link::ServerState::Connected) {
+                connected.notify_one();
+            }
+        }),
+        Arc::new(|_| {}),
+        Identity::generate(),
+    );
+    timeout(Duration::from_secs(5), ready.notified())
+        .await
+        .unwrap();
+    let code = id.code.to_string();
+    let request = svc.device_action(&code, &key, None, DeviceAction::LockScreen);
+    let reply = async {
+        let msg = next(&mut host).await;
+        let (inc, _kick) = incoming(&host, &router, id.code, msg);
+        let (mut io, admitted) = HostStreams::open(&inc, 1, 1, &gate).await.unwrap();
+        assert_eq!(
+            admitted.mode,
+            SessionMode::DeviceAction(DeviceAction::LockScreen)
+        );
+        assert!(io.files.is_none());
+        io.incoming.confirmation().await.unwrap();
+        io.out
+            .send(&HostMsg::DeviceAction(DeviceActionStatus::Unavailable))
+            .unwrap();
+        io.close(inc.session_id, Ok(())).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(request, reply);
+    assert_eq!(result, Ok(DeviceActionStatus::Unavailable));
+    wait_until("one-shot session closed", || broker.stats().sessions == 0).await;
+}
+
 /// 未知视频编码仍经过真实控制端会话转发给界面并确认；后面的已知帧继续接收。
 #[tokio::test]
 async fn unknown_video_codec_does_not_end_the_controller_session() {
@@ -2298,14 +2347,14 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     assert_eq!((st.sessions, st.starting), (1, 0));
     let paths = Arc::new(Paths::default());
     io.incoming.set_acks(paths.clone());
-    // 会话开始了（发了 Hello）：开始建直连
-    io.started().notify_one();
-
-    // 被控端：每 20 ms 一帧，控制端要关键帧时下一帧是关键帧；每 200 ms 发一条提示（控制消息）
+    // 先在中转上发一帧静止画面。直连通了、选路改变时不会有新帧来刷新统计。
+    let started = io.started();
+    let moving = Arc::new(AtomicBool::new(false));
+    // 画面动起来之后每 20 ms 一帧，控制端要关键帧时下一帧是关键帧；每 200 ms 发一条提示（控制消息）
     let keyframes = Arc::new(AtomicU32::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let pump = {
-        let (keyframes, stop) = (keyframes.clone(), stop.clone());
+        let (keyframes, stop, moving) = (keyframes.clone(), stop.clone(), moving.clone());
         tokio::spawn(async move {
             let mut seq = 0u32;
             let mut key = true;
@@ -2321,6 +2370,9 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
                         None => break,
                     },
                     _ = tick.tick() => {
+                        if seq > 0 && !moving.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         seq += 1;
                         let header = VideoHeader {
                             seq,
@@ -2352,9 +2404,9 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     };
     // 控制端：每一帧都确认，序号只增不减
     let svc = Arc::new(svc);
-    let frames = Arc::new(AtomicU32::new(0));
+    let (received_frames, mut frames) = watch::channel(0u32);
     let checker = {
-        let (svc, frames, sid) = (svc.clone(), frames.clone(), info.sid);
+        let (svc, sid) = (svc.clone(), info.sid);
         tokio::spawn(async move {
             let mut last = 0u32;
             while let Some(p) = received.recv().await {
@@ -2369,7 +2421,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
                     h.seq
                 );
                 last = h.seq;
-                frames.fetch_add(1, Ordering::Relaxed);
+                received_frames.send_modify(|n| *n += 1);
                 let _ = svc.ack(sid, 0, h.seq);
             }
         })
@@ -2384,10 +2436,14 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
         .unwrap();
     };
 
-    // 本机上直连比中转快：画面换到直连上
+    wait_for(&mut direct, false, 5).await;
+    started.notify_one();
+    // 本机上直连比中转快：即便最后一帧还来自中转，下一帧和声音也已经改走直连。
     wait_for(&mut direct, true, 10).await;
+    assert_eq!(*frames.borrow(), 1);
     assert_eq!(paths.lost.load(Ordering::Relaxed), 0);
     assert!(paths.changed.load(Ordering::Relaxed) >= 1);
+    moving.store(true, Ordering::Relaxed);
     // 控制消息（经两条路合并）照常到
     let before = notice_rx.len();
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2396,14 +2452,12 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     // 直连断了：被控端只往服务器发包
     host.punch.only_to(Some(relay));
     wait_for(&mut direct, false, 6).await;
-    assert_eq!(paths.lost.load(Ordering::Relaxed), 1);
-    assert!(
-        keyframes.load(Ordering::Relaxed) >= 1,
-        "no keyframe after losing the direct path"
-    );
-    // 画面在中转上接着来
-    let at = keyframes.load(Ordering::Relaxed);
+    // 选路通知和编码线程收到关键帧请求的顺序不固定。
     tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(paths.lost.load(Ordering::Relaxed), 1);
+    let at = keyframes.load(Ordering::Relaxed);
+    assert!(at >= 1, "no keyframe after losing the direct path");
+    // 画面在中转上接着来
     while notice_rx.try_recv().is_ok() {}
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(notice_rx.try_recv().is_ok(), "control messages stopped");
@@ -2414,6 +2468,16 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     wait_for(&mut direct, true, 15).await;
     assert!(keyframes.load(Ordering::Relaxed) >= at);
 
+    // 确认直连恢复后收到了新帧，再静止下来。即使不响应关键帧请求，标签也要能改回中转。
+    let before = *frames.borrow();
+    timeout(Duration::from_secs(3), frames.wait_for(|n| *n > before + 3))
+        .await
+        .expect("no video after returning to the direct path")
+        .unwrap();
+    moving.store(false, Ordering::Relaxed);
+    host.punch.only_to(Some(relay));
+    wait_for(&mut direct, false, 6).await;
+
     stop.store(true, Ordering::Relaxed);
     pump.await.unwrap().unwrap();
     // 检查的任务只在出错（序号倒退）时才会结束
@@ -2422,7 +2486,7 @@ async fn video_takes_the_direct_path_and_falls_back_to_the_relay() {
     } else {
         checker.abort();
     }
-    let frames = frames.load(Ordering::Relaxed);
+    let frames = *frames.borrow();
     assert!(frames > 100, "{frames}");
     drop(svc);
 }

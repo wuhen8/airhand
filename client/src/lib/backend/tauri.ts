@@ -5,7 +5,7 @@
 // 剪贴板由 Rust 同步这台电脑的。
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { currentMonitor, getCurrentWindow, Window as TauriWindow } from "@tauri-apps/api/window";
 import type {
   Backend,
   HostState,
@@ -14,6 +14,7 @@ import type {
   SavedDevice,
   ServerConfig,
   ServerSettings,
+  TerminalChunk,
   UpdateStatus,
   Updates,
   WindowFrame,
@@ -30,6 +31,12 @@ function unlistenLater(p: Promise<UnlistenFn>): () => void {
 function windowFrame(): WindowFrame {
   const w = getCurrentWindow();
   return {
+    visibilityWindow: async (label) => label ? TauriWindow.getByLabel(label) : w,
+    monitorSize: async () => {
+      const monitor = await currentMonitor();
+      return monitor && { width: monitor.size.width, height: monitor.size.height };
+    },
+    onMoved: (cb) => unlistenLater(w.onMoved(() => cb())),
     minimize: () => w.minimize(),
     toggleMaximize: () => w.toggleMaximize(),
     isMaximized: () => w.isMaximized(),
@@ -76,6 +83,8 @@ const serverSettings: ServerSettings = {
 /** 本机的被控端（见 src-tauri/src/status.rs 的 HostView、lib.rs 的 Action）：状态由 Rust 维护，托盘菜单里的操作也会发 host-changed */
 const host: LocalHost = {
   state: () => invoke<HostState>("host_state"),
+  readTerminal: (number, offset) => invoke<TerminalChunk | null>("read_terminal", { number, offset }),
+  virtualDisplayGpus: () => invoke<string[]>("virtual_display_gpus"),
   onChanged: (cb) => unlistenLater(listen<HostState>("host-changed", (e) => cb(e.payload))),
   run: (action) => invoke<void>("app_action", { action }),
 };

@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use airhand_link::ServerState;
+use airhand_link::host::terminal::LocalTerm;
 use airhand_proto::signal::Peer;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -58,6 +59,31 @@ pub struct HostStatus {
     /// 被控端、服务里的被控端是旧版本），托盘里不显示这一项
     #[serde(default)]
     pub remote_terminal: Option<bool>,
+    /// 本机仍在运行的终端（包含没有控制端连着的）。不包含输出和接回凭证。
+    #[serde(default)]
+    pub terminals: Vec<LocalTerm>,
+    /// Windows 虚拟显示器选卡。None：不可用或旧版被控端；空字符串：自动选择。
+    #[serde(default)]
+    pub virtual_display_gpu: Option<String>,
+    /// Windows、macOS：被控端的防窥策略，Windows 还可选择防窥方式。
+    #[serde(default)]
+    pub privacy_settings: Option<PrivacySettings>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivacySettings {
+    /// 旧版 Windows 服务只支持更换防窥方式。
+    #[serde(default)]
+    pub policy: Option<crate::config::PrivacyPolicy>,
+    /// `None`：这个系统不能选择隐私屏保。
+    pub saver: Option<bool>,
+    /// 旧版服务没有这项，不能让托盘显示它无法保存的选项。
+    #[serde(default, rename = "saverUsb")]
+    pub saver_usb: Option<bool>,
+    pub image: bool,
+    /// 更换图片后 `image` 仍为 true，设置页也要知道保存的结果。图片本身不放进状态。
+    pub revision: u32,
+    pub failed: bool,
 }
 
 impl Default for HostStatus {
@@ -72,6 +98,9 @@ impl Default for HostStatus {
             lock_on_end: None,
             prevent_sleep: None,
             remote_terminal: None,
+            terminals: Vec::new(),
+            virtual_display_gpu: None,
+            privacy_settings: None,
         }
     }
 }
@@ -99,6 +128,12 @@ pub struct Controller {
     /// 开的是远程终端（不看画面，见 `host::terminal`）
     #[serde(default)]
     pub terminal: bool,
+    #[serde(default)]
+    pub application: bool,
+    #[serde(default)]
+    pub extension: bool,
+    #[serde(default)]
+    pub view_only: bool,
 }
 
 pub type StatusHub = Arc<watch::Sender<AppStatus>>;
@@ -131,6 +166,11 @@ pub struct HostView {
     pub autostart: Option<AutostartView>,
     pub lock_on_end: Option<bool>,
     pub remote_terminal: Option<bool>,
+    #[cfg(target_os = "linux")]
+    pub wayland_mode: Option<crate::config::wayland::Mode>,
+    pub terminals: Vec<LocalTerm>,
+    pub virtual_display_gpu: Option<String>,
+    pub privacy_settings: Option<PrivacySettings>,
     pub prevent_sleep: Option<bool>,
     /// macOS：远程控制时暂停隔空投送
     pub pause_awdl: Option<AwdlView>,
@@ -140,7 +180,7 @@ pub struct HostView {
     pub windows_to_go: bool,
     /// Windows：仅为当前用户安装（不能控制锁屏和 UAC）
     pub user_install: bool,
-    /// macOS：可以在设置里卸载（是从 App 运行的）
+    /// macOS：可以在设置或托盘菜单里卸载（是从 App 运行的）
     pub can_uninstall: bool,
 }
 
@@ -152,6 +192,9 @@ pub struct ControllerView {
     pub ip: String,
     pub safety: Option<String>,
     pub terminal: bool,
+    pub application: bool,
+    pub extension: bool,
+    pub view_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -217,11 +260,20 @@ impl HostView {
                     ip: c.peer.ip.to_string(),
                     safety: c.safety.clone(),
                     terminal: c.terminal,
+                    application: c.application,
+                    extension: c.extension,
+                    view_only: c.view_only,
                 })
                 .collect(),
             autostart: autostart(st),
             lock_on_end: h.lock_on_end,
             remote_terminal: h.remote_terminal,
+            #[cfg(target_os = "linux")]
+            wayland_mode: (hosting && crate::host::wayland::active())
+                .then(crate::config::wayland::current),
+            terminals: h.terminals.clone(),
+            virtual_display_gpu: h.virtual_display_gpu.clone(),
+            privacy_settings: h.privacy_settings,
             prevent_sleep: h.prevent_sleep,
             pause_awdl: awdl(),
             permissions: permissions(hosting),
@@ -268,7 +320,7 @@ fn autostart(_: &AppStatus) -> Option<AutostartView> {
 }
 
 #[cfg(target_os = "macos")]
-fn awdl() -> Option<AwdlView> {
+pub(crate) fn awdl() -> Option<AwdlView> {
     use crate::awdl::Installed;
     let v = crate::awdl::view();
     let problem = match (v.installed, &v.error) {
@@ -287,7 +339,7 @@ fn awdl() -> Option<AwdlView> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn awdl() -> Option<AwdlView> {
+pub(crate) fn awdl() -> Option<AwdlView> {
     None
 }
 
@@ -329,7 +381,7 @@ fn user_install(_: &AppStatus) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn can_uninstall() -> bool {
+pub(crate) fn can_uninstall() -> bool {
     crate::login_item::bundle().is_some()
 }
 

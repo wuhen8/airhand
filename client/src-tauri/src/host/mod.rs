@@ -1,11 +1,14 @@
 //! 被控端服务：保持与服务器的连接（自动重连、取回原控制码），并为每个控制端请求启动会话。
 
+#[cfg(windows)]
+mod application;
 pub(crate) mod audio;
 pub mod capture;
 pub(crate) mod clock;
 mod cursor;
 #[cfg(windows)]
 pub(crate) mod desktop;
+mod device_action;
 #[cfg(any(windows, target_os = "linux"))]
 pub(crate) mod dock;
 pub mod encoder;
@@ -24,6 +27,8 @@ pub(crate) mod sck;
 mod session;
 pub(crate) mod terminal;
 pub mod virtual_display;
+#[cfg(target_os = "linux")]
+pub(crate) mod wayland;
 #[cfg(target_os = "linux")]
 pub(crate) mod x11;
 
@@ -66,7 +71,7 @@ pub(crate) fn dpi_aware<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// 被控端缺少的系统权限：`(屏幕与系统录音, 辅助功能)`，true = 缺少。目前只有 macOS 需要用户授权。
+/// 整个被控端缺少的系统权限：`(屏幕与系统录音, 辅助功能)`，true = 缺少。Wayland 的授权是每会话独立的。
 pub(crate) fn missing_permissions() -> (bool, bool) {
     #[cfg(target_os = "macos")]
     {
@@ -195,13 +200,26 @@ impl HostService {
         // 不自动睡眠只有 macOS 有（菜单里只在知道现在的设置时显示）
         let prevent_sleep = cfg!(target_os = "macos").then(power::prevent_sleep);
         let remote_terminal = Some(terminal::allowed());
+        #[cfg(windows)]
+        let virtual_display_gpu =
+            virtual_display::available().then(virtual_display::gpu::preference);
+        #[cfg(not(windows))]
+        let virtual_display_gpu = None;
+        #[cfg(any(windows, target_os = "macos"))]
+        let privacy_settings = Some(virtual_display::settings::current());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let privacy_settings = None;
         hub.send_if_modified(|s| {
             let changed = s.host.lock_on_end != lock_on_end
                 || s.host.prevent_sleep != prevent_sleep
-                || s.host.remote_terminal != remote_terminal;
+                || s.host.remote_terminal != remote_terminal
+                || s.host.virtual_display_gpu != virtual_display_gpu
+                || s.host.privacy_settings != privacy_settings;
             s.host.lock_on_end = lock_on_end;
             s.host.prevent_sleep = prevent_sleep;
             s.host.remote_terminal = remote_terminal;
+            s.host.virtual_display_gpu = virtual_display_gpu;
+            s.host.privacy_settings = privacy_settings;
             changed
         });
         let gate = DesktopGate::load(hub.clone());
@@ -235,6 +253,7 @@ impl Drop for HostService {
     fn drop(&mut self) {
         // 中止任务会依次释放会话、QUIC 连接（自动向服务器发送关闭帧）
         self.task.abort();
+        terminal::kill_all();
     }
 }
 
@@ -252,6 +271,8 @@ async fn run(
         code: code.clone(),
     });
     let mut links = config::watch_link();
+    let host_terms = terminal::host();
+    let mut terminals = host_terms.subscribe();
     loop {
         let link = links.borrow_and_update().clone();
         {
@@ -278,6 +299,16 @@ async fn run(
                 tokio::select! {
                     // 不会结束（一直重连）
                     () = &mut host => break,
+                    Ok(()) = terminals.changed() => {
+                        let list = host_terms.list();
+                        events.hub.send_if_modified(|s| {
+                            if s.host.terminals == list {
+                                return false;
+                            }
+                            s.host.terminals = list;
+                            true
+                        });
+                    }
                     Some(cmd) = cmds.recv() => {
                         let _ = tx.send(cmd);
                     }
@@ -346,7 +377,7 @@ impl HostEvents for TrayStatus {
     }
 
     fn kicked(&self, cmd: HostCmd) {
-        // 断线后留着等控制端接回来的终端也结束（开着的随会话结束）
+        // 包括已经断开的终端
         terminal::kill_all();
         // 更换控制码：配对码也换一个，配对过的控制端全部忘掉（被断开的人不能拿着旧的配对连回来）
         if cmd == HostCmd::NewCode {

@@ -652,12 +652,19 @@ impl Console {
                         .reply(req.id, Err(Problem::failed("too many pending connections")));
                     return;
                 }
-                // 终端会话不同步剪贴板（终端里的复制、粘贴由控制台自己处理）
+                // 只有普通远程桌面需要本机剪贴板。
                 let frontend = match self.clipboard {
-                    Some(new) if !opts.terminal => Frontend::Desktop {
-                        clipboard: new(),
-                        sync: clipboard,
-                    },
+                    Some(new)
+                        if !opts.terminal
+                            && !opts.application
+                            && !opts.view_only
+                            && opts.extension.is_none() =>
+                    {
+                        Frontend::Desktop {
+                            clipboard: new(),
+                            sync: clipboard,
+                        }
+                    }
                     _ => Frontend::Browser,
                 };
                 let (svc, out) = (self.svc.clone(), self.out.clone());
@@ -989,6 +996,7 @@ mod tests {
                 adaptive: true,
                 codec: Codec::AV1,
                 draw_cursor: false,
+                video_paused: false,
             }
         );
         assert!(opts.audio);

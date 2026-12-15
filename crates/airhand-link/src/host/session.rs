@@ -26,7 +26,10 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use airhand_proto::session::{ByeReason, HostMsg, InputEvent, QualitySettings, StreamView};
+use airhand_proto::handshake::{DeviceAction, SessionMode};
+use airhand_proto::session::{
+    ByeReason, DeviceActionStatus, HostMsg, InputEvent, QualitySettings, StreamView,
+};
 use anyhow::{Result, bail};
 use bytes::Bytes;
 use tokio::sync::{mpsc, watch};
@@ -146,6 +149,8 @@ pub enum Request {
     /// 看哪几个显示器：第 `i` 项是第 `i` 路画面（见 `airhand_proto::session` 的"多屏"）。显示器的序号、有几项都没检查过
     /// （[`resolve_view`]）。只看一个显示器（`ControllerMsg::SelectDisplay`）也是它
     View(Vec<StreamView>),
+    /// 应用会话：选择窗口，或返回窗口列表。
+    Application(Option<u32>),
     /// 控制端复制了文本（不会超过 [`airhand_proto::session::MAX_CLIPBOARD_TEXT`]）
     Clipboard(String),
     /// 控制端复制了文件（见 [`crate::files`]）：放进本机剪贴板，本机有程序粘贴时才去取内容。
@@ -153,12 +158,29 @@ pub enum Request {
     ClipboardFiles(crate::files::RemoteOffer),
     /// 打开 / 关闭声音
     Audio(bool),
+    /// 让被控端的默认输出静音，不改变声音订阅。仅观看不能使用。
+    HostMute(bool),
     /// 打开 / 关闭控制端的麦克风（见 [`MicSink`]）
     Mic(bool),
     /// 打开 / 关闭防窥模式（见 `airhand_proto::session` 的"防窥模式"）。不支持的平台什么也不做
     Privacy(bool),
+    /// 打开 / 关闭本会话的无线扩展屏
+    Extend(bool),
+    /// 切换独立扩展屏方向（true 横屏，false 竖屏）
+    OrientExtension(bool),
+    VirtualDisplay(airhand_proto::session::VirtualDisplaySettings),
     /// 远程终端的请求：会话自己处理（[`super::terminal`]），不会到平台
     Terminal(TermRequest),
+}
+
+impl Request {
+    /// 仅观看只放行音视频请求。新加的操作默认不允许。
+    fn allowed_for_viewer(&self) -> bool {
+        matches!(
+            self,
+            Self::Settings(_) | Self::Keyframe(_) | Self::View(_) | Self::Audio(_)
+        )
+    }
 }
 
 /// 控制端要看的显示器（[`Request::View`]）落到这台被控端上（`displays` 个显示器，最多同时发 `max` 路）：
@@ -236,8 +258,12 @@ pub trait Platform: Send {
     /// 必须能随时取消、不丢东西（等定时器、等通道可以；真正做事放在 [`Platform::event`] 里）
     fn next_event(&mut self) -> impl Future<Output = Self::Event> + Send;
 
-    /// 处理 [`Platform::next_event`] 等到的事。返回错误时会话结束
-    fn event(&mut self, event: Self::Event) -> impl Future<Output = Result<()>> + Send;
+    /// 处理 [`Platform::next_event`] 等到的事。返回错误时会话失败；本机用户停止共享时返回
+    /// `Some`，让会话发 Bye 并正常结束，不等控制端自己断开，也不触发自动重连。
+    fn event(
+        &mut self,
+        event: Self::Event,
+    ) -> impl Future<Output = Result<Option<ByeReason>>> + Send;
 
     /// 视频确认超过期限，控制心跳仍正常也应结束会话，避免永久冻结画面。
     fn video_stalled(&self) -> bool {
@@ -308,11 +334,11 @@ impl<A: Platform, B: Platform> Platform for Either<A, B> {
         }
     }
 
-    async fn event(&mut self, event: Self::Event) -> Result<()> {
+    async fn event(&mut self, event: Self::Event) -> Result<Option<ByeReason>> {
         match (self, event) {
             (Either::Left(a), Either::Left(e)) => a.event(e).await,
             (Either::Right(b), Either::Right(e)) => b.event(e).await,
-            _ => Ok(()),
+            _ => Ok(None),
         }
     }
 
@@ -342,17 +368,20 @@ impl<A: Platform, B: Platform> Platform for Either<A, B> {
 ///
 /// * `gate`：让不让这个控制端进来（拒绝时返回错误，还没有调用 `platform`）；
 /// * `video_queue` / `audio_queue`：画面、声音的发送队列有多长（见 [`HostStreams::open`]）；
+/// * `on_action`：仅在设备操作会话确认后调用一次，不创建普通会话的 `platform`；
 /// * `platform`：握手通过之后建起这个会话的平台部分（控制端还没确认：确认了才调用 [`Platform::confirmed`]）。
-pub async fn serve<P, F>(
+pub async fn serve<P, F, A>(
     inc: Incoming,
     gate: &dyn Gate,
     video_queue: usize,
     audio_queue: usize,
+    on_action: impl FnOnce(&Admitted, DeviceAction) -> A,
     platform: F,
 ) -> Result<()>
 where
     P: Platform,
     F: FnOnce(&Admitted, Senders) -> P,
+    A: Future<Output = DeviceActionStatus> + Send,
 {
     let session_id = inc.session_id;
     let mut kick = inc.kick.clone();
@@ -366,6 +395,26 @@ where
     if admitted.admission == Admission::Known {
         info!(session_id, "a known controller connected");
     }
+    if let SessionMode::DeviceAction(action) = admitted.mode {
+        // IK 的第一条消息可被重放：必须先解开本次握手的确认，再检查本机是否已经断开或撤销配对。
+        // 不启动采集、终端或输入处理，也不接收第二个操作。
+        let reply = tokio::select! {
+            biased;
+            _ = kick.changed() => HostMsg::Bye(*kick.borrow()),
+            () = tokio::time::sleep(CONFIRM_TIMEOUT) => bail!("unconfirmed device action"),
+            confirmed = io.incoming.confirmation() => {
+                confirmed?;
+                if kick.has_changed().unwrap_or(true) || !gate.is_known(&admitted.key) {
+                    HostMsg::Bye(ByeReason::Kicked)
+                } else {
+                    info!(session_id, ?action, "confirmed device action");
+                    HostMsg::DeviceAction(on_action(&admitted, action).await)
+                }
+            }
+        };
+        io.out.send(&reply)?;
+        return io.close(session_id, Ok(())).await;
+    }
     let out = io.out.clone();
     let started = io.started();
     let mut platform = platform(
@@ -378,8 +427,7 @@ where
         },
     );
     // 终端会话的终端：会话任务被中止时随之放开（算断掉的，留着等控制端接回来）
-    let mut terms = admitted
-        .terminal
+    let mut terms = (admitted.mode == SessionMode::Terminal)
         .then(|| platform.terminals())
         .flatten()
         .map(|host| host.session(admitted.key, session_id, out.clone()));
@@ -396,17 +444,10 @@ where
     )
     .await;
     // 先停掉还拿着发送端的东西，写任务才能把排着的（例如 Bye）发完
-    if let Some(t) = &mut terms {
-        t.suspend();
-    }
+    drop(terms);
     platform.stop().await;
     drop(out);
-    let result = io.close(session_id, result).await;
-    // 正常结束（控制端断开、本机用户断开了它）的终端马上结束，断掉的留着
-    if let Some(t) = terms {
-        t.end(result.is_ok());
-    }
-    result
+    io.close(session_id, result).await
 }
 
 /// 会话的主循环（见模块说明）。正常结束（控制端断开、发了 Bye）时为 `Ok`。
@@ -428,8 +469,9 @@ async fn drive<P: Platform>(
         out.send(&HostMsg::Bye(*kick.borrow_and_update()))?;
         return Ok(());
     }
+    let view_only = admitted.mode == SessionMode::ViewOnly;
     incoming.set_acks(platform.acks());
-    if let Some(mic) = platform.mic() {
+    if !view_only && let Some(mic) = platform.mic() {
         incoming.set_mic(mic);
     }
     // 不等确认就开始（见模块说明）
@@ -438,7 +480,7 @@ async fn drive<P: Platform>(
             settings: admitted.settings,
             audio: admitted.audio,
             view: admitted.view.clone(),
-            privacy: admitted.privacy,
+            privacy: !view_only && admitted.privacy,
         })
         .await?;
     info!(session_id, "session started");
@@ -465,13 +507,17 @@ async fn drive<P: Platform>(
                 confirmed = true;
                 info!(session_id, "the controller confirmed the handshake");
                 platform.confirmed();
+                if let Some(t) = terms {
+                    t.confirmed(&admitted.name);
+                }
             }
             () = tokio::time::sleep_until(confirm_by), if !confirmed => {
                 bail!("the controller didn't confirm the handshake");
             }
-            req = incoming.recv() => {
+            req = incoming.recv(), if confirmed || terms.is_none() => {
                 match req {
                     None => return Ok(()),
+                    Some(req) if view_only && !req.allowed_for_viewer() => {}
                     // 终端不到平台（见 super::terminal）
                     Some(Request::Terminal(r)) => match terms {
                         Some(t) => t.handle(r).await,
@@ -491,7 +537,12 @@ async fn drive<P: Platform>(
                 out.send(&HostMsg::Bye(reason))?;
                 return Ok(());
             }
-            event = platform.next_event() => platform.event(event).await?,
+            event = platform.next_event() => {
+                if let Some(reason) = platform.event(event).await? {
+                    out.send(&HostMsg::Bye(reason))?;
+                    return Ok(());
+                }
+            }
             e = writer.failed() => return Err(e),
             _ = watchdog.tick() => {
                 if platform.video_stalled() {
@@ -571,12 +622,12 @@ mod tests {
         async fn next_event(&mut self) -> Option<u32> {
             self.events.recv().await
         }
-        async fn event(&mut self, e: Option<u32>) -> Result<()> {
+        async fn event(&mut self, e: Option<u32>) -> Result<Option<ByeReason>> {
             match e {
                 Some(e) => self.log.push(Call::Event(e)),
-                None => std::future::pending().await,
+                None => return Ok(Some(ByeReason::Kicked)),
             }
-            Ok(())
+            Ok(None)
         }
         async fn stop(self) {}
     }
@@ -608,7 +659,7 @@ mod tests {
             audio: true,
             view: Vec::new(),
             privacy: false,
-            terminal: false,
+            mode: Default::default(),
         }
     }
 
@@ -621,6 +672,10 @@ mod tests {
 
     /// 还没确认的会话（[`Harness::confirm`]）
     fn unconfirmed(admission: Admission) -> Harness {
+        with_intro(admitted(admission))
+    }
+
+    fn with_intro(intro: Admitted) -> Harness {
         let log = Log::default();
         let (to_host, control_in) = mpsc::channel(16);
         let (events_tx, events) = mpsc::channel(16);
@@ -641,7 +696,7 @@ mod tests {
             let mut writer = Writer(OwnedTask(tokio::spawn(std::future::pending())));
             drive(
                 7,
-                &admitted(admission),
+                &intro,
                 &mut platform,
                 &out,
                 &mut incoming,
@@ -725,6 +780,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn device_action_runs_once_only_after_confirmation_and_never_starts_a_desktop() {
+        use crate::controller::{FromHost, establish};
+        use crate::lanes::{Router, open_lane};
+        use crate::secure::{Identity, InitiatorParams, controller_intro, initiate};
+        use airhand_proto::SessionLane;
+        use airhand_proto::handshake::PublicKey;
+
+        struct Paired(Identity, PublicKey);
+        impl Gate for Paired {
+            fn identity(&self) -> Identity {
+                self.0.clone()
+            }
+            fn is_known(&self, key: &PublicKey) -> bool {
+                *key == self.1
+            }
+        }
+
+        let me = Identity::generate();
+        let gate = Paired(Identity::generate(), *me.public());
+        let mut intro =
+            controller_intro("phone", "Android", Default::default(), false, vec![], false);
+        intro.mode = SessionMode::DeviceAction(DeviceAction::Shutdown);
+        let (initiator, init) = initiate(InitiatorParams {
+            code: 123456,
+            me: &me,
+            host_key: Some(*gate.0.public()),
+            pairing: None,
+            intro: &intro,
+        })
+        .unwrap();
+        let (client, host) = crate::tests::quic_pair().await;
+        let (client_router, _c) = Router::start(&client);
+        let (router, _h) = Router::start(&host);
+        let (kick, _) = watch::channel(ByeReason::Kicked);
+        let incoming = |session_id| Incoming {
+            conn: host.clone(),
+            router: router.clone(),
+            session_id,
+            init: init.clone(),
+            code: 123456,
+            peer: airhand_proto::signal::Peer {
+                name: "phone".into(),
+                ip: "127.0.0.1".parse().unwrap(),
+            },
+            kick: kick.subscribe(),
+            direct: None,
+            file_limit: None,
+        };
+        let mut calls = Vec::new();
+        let mut handle = |_: &Admitted, action| {
+            calls.push(action);
+            std::future::ready(DeviceActionStatus::Accepted)
+        };
+        let desktop = |_: &Admitted, _: Senders| -> Fake { panic!("started a desktop") };
+        let controller = async {
+            let mut link = establish(&client_router, &client, 1, initiator)
+                .await
+                .unwrap();
+            assert!(matches!(
+                link.receiver.recv().await.unwrap(),
+                FromHost::Control(HostMsg::DeviceAction(DeviceActionStatus::Accepted))
+            ));
+        };
+        let (result, ()) = tokio::join!(
+            serve(incoming(1), &gate, 1, 1, &mut handle, desktop),
+            controller
+        );
+        result.unwrap();
+
+        // 重放相同的握手首包，但拿不出本次的确认。不得再次执行。
+        let mut stream = open_lane(&client, 2, SessionLane::Control).await.unwrap();
+        stream.write_all(&framing::frame(&[0; 40])).await.unwrap();
+        assert!(
+            serve(incoming(2), &gate, 1, 1, handle, desktop)
+                .await
+                .is_err()
+        );
+        assert_eq!(calls, [DeviceAction::Shutdown]);
+    }
+
+    #[tokio::test]
     async fn a_kick_during_the_handshake_prevents_start() {
         // current-thread runtime: send before yielding, so drive first sees the pending kick.
         for admission in [Admission::Known, Admission::Paired] {
@@ -737,6 +873,59 @@ mod tests {
             assert!(h.log.take().is_empty());
             assert!(h.task.await.unwrap().is_ok());
         }
+    }
+
+    #[tokio::test]
+    async fn view_only_accepts_media_but_no_control_requests() {
+        let mut h = with_intro(Admitted {
+            mode: SessionMode::ViewOnly,
+            privacy: true, // 即使控制端在握手里要求防窥也不执行。
+            ..admitted(Admission::Known)
+        });
+        h.confirm();
+        h.settle().await;
+        for msg in [
+            ControllerMsg::Input {
+                t: 0,
+                events: click(),
+            },
+            ControllerMsg::Clipboard { text: "hi".into() },
+            ControllerMsg::Privacy { on: true },
+            ControllerMsg::HostMute { on: true },
+            ControllerMsg::Extend { on: true },
+            ControllerMsg::OrientExtension { landscape: false },
+            ControllerMsg::VirtualDisplay(Default::default()),
+            ControllerMsg::Mic { enabled: true },
+            ControllerMsg::Application { id: Some(7) },
+            ControllerMsg::SelectDisplay { index: 1 },
+            ControllerMsg::Settings(fast()),
+            ControllerMsg::Audio { enabled: false },
+            ControllerMsg::RequestKeyframe {
+                stream: 0,
+                after: 3,
+            },
+        ] {
+            h.send(msg).await;
+        }
+        h.settle().await;
+        assert_eq!(
+            h.log.take(),
+            [
+                Call::Start(Start {
+                    settings: QualitySettings::default(),
+                    audio: true,
+                    view: Vec::new(),
+                    privacy: false,
+                }),
+                Call::Confirmed,
+                Call::Request(Request::View(vec![StreamView::display(1)])),
+                Call::Request(Request::Settings(fast().sanitized())),
+                Call::Request(Request::Audio(false)),
+                Call::Request(Request::Keyframe(Some((0, 3)))),
+            ]
+        );
+        drop(h.to_host);
+        assert!(h.task.await.unwrap().is_ok());
     }
 
     #[tokio::test]
@@ -818,6 +1007,20 @@ mod tests {
         drop(h.confirm.take());
         assert!((&mut h.task).await.unwrap().is_ok());
         assert!(!h.log.take().contains(&Call::Confirmed));
+    }
+
+    #[tokio::test]
+    async fn stopping_sharing_ends_the_session_without_waiting_for_the_controller() {
+        let mut h = session(Admission::Known);
+        h.settle().await;
+        // 模拟平台从系统收到停止共享通知，控制端仍连着。
+        drop(h.events);
+        assert!(h.task.await.unwrap().is_ok());
+        let frame = h.control.try_recv().unwrap();
+        assert!(matches!(
+            framing::decode_known(&frame[framing::PREFIX..]).unwrap(),
+            HostMsg::Bye(ByeReason::Kicked)
+        ));
     }
 
     #[tokio::test]

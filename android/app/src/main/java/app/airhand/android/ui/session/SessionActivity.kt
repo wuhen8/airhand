@@ -11,7 +11,6 @@ import android.view.MotionEvent
 import android.view.Surface
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -62,7 +61,9 @@ import app.airhand.android.controller.PadState
 import app.airhand.android.controller.RemoteSession
 import app.airhand.android.core.Code
 import app.airhand.android.core.DisplayInfo
+import app.airhand.android.core.ExtensionState
 import app.airhand.android.core.OsKind
+import app.airhand.android.ui.AirhandActivity
 import app.airhand.android.ui.Messages
 import app.airhand.android.ui.theme.AirhandTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -78,12 +79,13 @@ import kotlinx.coroutines.launch
  *
  * 横屏还是竖屏跟着对方的画面走，手机上可以在菜单里换（见 [ScreenOrientation]）；电视一直横着。
  */
-class SessionActivity : ComponentActivity(), RemoteView.Host {
+class SessionActivity : AirhandActivity(), RemoteView.Host {
     private val app get() = AirhandApp.instance
     private var session: RemoteSession? = null
     private lateinit var view: RemoteView
     private val keyboardOpen = mutableStateOf(false)
     private val orientation = ScreenOrientation()
+    private var followVirtual = false
     private val landscape = mutableStateOf(true)
     private var autoRotate = true
     private var manualLandscape: Boolean? = null
@@ -112,7 +114,7 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             return
         }
         session = s
-        val tv = s.viewOnly || AirhandApp.isTv(this)
+        val tv = s.mode == RemoteSession.Mode.TV || AirhandApp.isTv(this)
         volumeControlStream = AudioManager.STREAM_MUSIC
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -124,8 +126,8 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
         view = RemoteView(this, this).apply {
-            interactive = !tv
-            if (tv) {
+            interactive = !tv && !s.viewOnly
+            if (!interactive) {
                 isFocusable = false
                 isFocusableInTouchMode = false
                 showCursor = false
@@ -134,6 +136,14 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         // 横竖屏：默认跟随手机重力感应自动旋转，也可在设置里关闭改为跟随对方画面方向，或菜单里手动切换；电视保持横屏
         if (AirhandApp.isTv(this)) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else if (s.extension != null) {
+            // 扩展屏由本机决定方向，不能再让上一帧视频或对方主屏把手机转回去。
+            lifecycleScope.launch {
+                s.extensionDisplay.filterNotNull().collect { display ->
+                    if (display.canRotate) manualLandscape = null
+                    applyOrientation()
+                }
+            }
         } else {
             autoRotate = app.settings.value.autoRotate
             landscape.value = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -143,6 +153,17 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
                 app.settings.flow.collect { st ->
                     if (autoRotate != st.autoRotate) {
                         autoRotate = st.autoRotate
+                        manualLandscape = null
+                        applyOrientation()
+                    }
+                }
+            }
+            lifecycleScope.launch {
+                s.virtualDisplay.collect { display ->
+                    // 跟随本机时，不能再按对方上一帧的方向把手机转回去。
+                    val follow = display != null && display.size.follow && display.state != "shared"
+                    if (followVirtual != follow) {
+                        followVirtual = follow
                         manualLandscape = null
                         applyOrientation()
                     }
@@ -223,8 +244,9 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
         video ?: displays.firstOrNull { it.index == current }?.let { it.width to it.height }
 
     private fun applyOrientation() {
-        val manual = manualLandscape
-        if (autoRotate && manual == null) {
+        val size = session?.extension
+        val manual = manualLandscape ?: size?.takeUnless { it.follow || it.width == it.height }?.landscape
+        if ((autoRotate || followVirtual) && manual == null) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
             landscape.value = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
             return
@@ -247,7 +269,14 @@ class SessionActivity : ComponentActivity(), RemoteView.Host {
 
     /** 菜单里的“切到竖屏 / 切到横屏”：手动切到另一个方向 */
     private fun rotate() {
-        if (autoRotate) {
+        val s = session
+        val display = s?.extensionDisplay?.value
+        if (s != null && display?.canRotate == true) {
+            s.followExtension(false)
+            s.orientExtension(!display.size.landscape)
+            return
+        }
+        if (autoRotate || followVirtual) {
             manualLandscape = !landscape.value
         } else {
             orientation.toggle()
@@ -350,6 +379,7 @@ fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boo
     val phase by session.phase.collectAsState()
     val video by session.videoSize.collectAsState()
     val name by session.hostName.collectAsState()
+    val extension = session.extensionDisplay.collectAsState().value?.state
     val who = name.ifBlank { Code.format(session.code) }
     LaunchedEffect(phase) { if (phase is RemoteSession.Phase.Closed) onExit() }
 
@@ -357,7 +387,20 @@ fun SessionStatus(session: RemoteSession, big: Boolean, onExit: () -> Unit): Boo
 
     val st: St? = when (val p = phase) {
         RemoteSession.Phase.Connecting -> St(true, ctx.getString(R.string.session_connecting, who), null, false, false, true)
-        RemoteSession.Phase.Live -> if (video == null) St(true, ctx.getString(R.string.session_waiting_video), null, false, false, false) else null
+        RemoteSession.Phase.Live -> when {
+            session.extension != null && extension != ExtensionState.ON -> {
+                val hint = when (extension) {
+                    null, ExtensionState.STARTING -> R.string.extension_starting
+                    ExtensionState.PRIVACY -> R.string.extension_privacy
+                    ExtensionState.UNAVAILABLE -> R.string.problem_extension_unavailable
+                    else -> R.string.extension_failed
+                }
+                val starting = hint == R.string.extension_starting
+                St(starting, ctx.getString(R.string.extension_mode), ctx.getString(hint), false, !starting, true)
+            }
+            video == null -> St(true, ctx.getString(R.string.session_waiting_video), null, false, false, false)
+            else -> null
+        }
         is RemoteSession.Phase.Reconnecting -> St(true, ctx.getString(R.string.session_reconnecting), Messages.problem(ctx, p.reason), false, false, true)
         is RemoteSession.Phase.WaitingHost -> St(true, ctx.getString(R.string.session_waiting_host, who), ctx.getString(R.string.session_waiting_host_detail), true, false, true)
         is RemoteSession.Phase.Ended -> St(false, ctx.getString(R.string.session_ended), Messages.problem(ctx, p.reason), true, true, true)

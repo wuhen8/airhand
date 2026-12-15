@@ -30,9 +30,10 @@
 // 不管哪种模式，锁定期间按键的状态只跟着按下 / 松开走，不看单纯移动的 buttons（Windows 上锁定时它是 0，见 buttonsAfter）。
 //
 // 怎么放开鼠标（解除锁定）：
-// * 浏览器自己的 Esc：只在 Esc 没被键盘锁定时有用。全屏时键盘整个被锁定（见 actions.ts），
+// * 浏览器自己的 Esc：只在 Esc 没被键盘锁定时有用。全屏时默认锁定整个键盘（见 keyboard-lock.ts），
 //   Esc 交给网页、发给对方（游戏要用），浏览器不再用它解除锁定，而这时指针也碰不到顶端、叫不出工具栏；
 // * 所以锁定时长按 Esc（ESC_HOLD_MS）由这里自己解除：短按照常马上发给对方，按住期间不发自动重复。
+//   Windows 窗口模式下还会放开系统快捷键（见 keyboard-lock.ts）。
 // 放开之后：自动模式到下一次点击之前不再自动锁定，游戏模式点一下画面重新锁定。
 //
 // Ctrl+Alt+Shift+M：进入 / 退出游戏模式（退出时回到之前的自动或桌面模式）。
@@ -44,6 +45,7 @@
 // 指针锁定、设备像素比例都按画面所在的窗口算（element.ownerDocument），不是主窗口的。
 import type { InputEvent, MouseButton, MouseMode } from "./api";
 import { isPasteKey } from "./files.ts";
+import { pageFullscreen } from "./keyboard-lock.ts";
 
 /** 指针在网页里的位置 */
 type Point = Pick<MouseEvent, "clientX" | "clientY">;
@@ -161,6 +163,7 @@ export class RemoteInput {
   onModeChange: (() => void) | null = null;
   /** 鼠标模式变了（工具栏、快捷键）：会话据此让对方画不画光标、记进我的设备 */
   onMouseMode: ((mode: MouseMode) => void) | null = null;
+  allowGame = true;
   /**
    * 粘贴键先让浏览器触发 paste 事件（网页版：里面可能有这里复制的文件，见 files.ts），这个键等它处理完再发。
    * 不设置时粘贴键和别的键一样直接发（桌面版的剪贴板由 Rust 端自己同步）
@@ -251,6 +254,7 @@ export class RemoteInput {
     this.scheduled = false;
     this.queue = [];
     this.pressed.clear();
+    this.swallowed.clear();
     this.buttons = 0;
     this.wheel = { x: 0, y: 0 };
     this.lastPointer = null;
@@ -265,7 +269,9 @@ export class RemoteInput {
   }
   dispose() { this.reset(); this.abort.abort(); }
   releaseAll() {
+    this.cancelEscHold();
     this.pressed.clear();
+    this.swallowed.clear();
     this.buttons = 0;
     this.enqueue([{ type: "releaseAll" }], true);
     this.settleRemoteCursor();
@@ -371,6 +377,11 @@ export class RemoteInput {
       this.escTimer = undefined;
       // 这期间可能已经解除了（例如游戏打开菜单，光标出现了）
       if (this.relative) this.release();
+      const page = this.doc && pageFullscreen(this.doc);
+      if (page?.windowedLocked) {
+        this.canvas.blur(); // 触发下面的 releaseAll；下次点画面才重新接管
+        page.releaseWindowed();
+      }
     }, ESC_HOLD_MS);
   }
   private cancelEscHold() {
@@ -502,6 +513,14 @@ export class RemoteInput {
       c.addEventListener(name, fn as EventListener, { ...opts, signal });
     const doc = this.doc;
     if (doc) {
+      // 切到别的程序或系统收回键盘锁时，画面元素不一定收到 blur / keyup。
+      const releaseHeld = () => {
+        if (!this.pressed.size && !this.buttons && !this.swallowed.size) return;
+        this.releaseAll();
+      };
+      doc.defaultView?.addEventListener("blur", releaseHeld, { signal });
+      doc.addEventListener("visibilitychange", () => { if (doc.hidden) releaseHeld(); }, { signal });
+      doc.addEventListener("fullscreenchange", () => { if (!doc.fullscreenElement) releaseHeld(); }, { signal });
       doc.addEventListener("pointerlockchange", () => this.onLockChange(), { signal });
       doc.addEventListener("pointerlockerror", () => {
         this.lockPending = false;
@@ -566,13 +585,13 @@ export class RemoteInput {
         setTimeout(() => this.enqueue([{ type: "key", code, down: true }], true), 0);
         return;
       }
-      if (isLockShortcut(e)) {
+      if (this.allowGame && isLockShortcut(e)) {
         if (!e.repeat) this.toggleGame();
         this.swallowed.add(code);
         return;
       }
       // 锁定时的 Esc（全屏时浏览器不再用它解除锁定）：照常发给对方，按住够久就解除，松开之前不发自动重复
-      if (code === "Escape" && (this.escHeld || this.locked)) {
+      if (code === "Escape" && (this.escHeld || this.locked || (doc && pageFullscreen(doc).windowedLocked))) {
         if (e.repeat) return;
         this.holdEsc();
       }
@@ -601,7 +620,7 @@ export class RemoteInput {
       events.push({ type: "key", code: this.outgoingCode(code), down: false });
       this.enqueue(events, true);
     });
-    on("blur", () => { this.cancelEscHold(); this.releaseAll(); });
+    on("blur", () => this.releaseAll());
   }
 
   private tapCaps() {

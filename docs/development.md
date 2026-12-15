@@ -27,6 +27,11 @@ cargo test --lib
 cargo test --lib ltr_probe -- --ignored --nocapture
 # audio loopback capture (needs an audio output device; plays a 1.5 s test tone at -60 dBFS, barely audible)
 cargo test --lib loopback_captures_tone -- --ignored --nocapture
+# Temporarily mute the default output. Run separately: restore after the last session; capture a tone while muted (Windows 11 / Linux)
+cargo test --lib mute_until_last_session_leaves -- --ignored
+cargo test --lib muted_output_still_captures_tone -- --ignored --nocapture
+# Windows: two sessions share one USB keyboard and mouse through usbip-win2 until the last one ends (sends no input)
+cargo test --lib plugs_one_keyboard_and_mouse -- --ignored --nocapture
 # Windows: the controller's microphone into a USB microphone plugged through airhand-dock (needs usbip-win2), recorded back
 # as a 1 kHz tone; still plugged after it's turned off, unplugged when the session ends. AIRHAND_TEST_MIC_SERIAL=<new serial>
 # makes it a microphone this computer has never seen (Windows sets it up the first time)
@@ -37,6 +42,8 @@ cargo test --lib plugs_a_virtual_gamepad -- --ignored --nocapture
 cargo test --lib native_mic_cleanup -- --ignored --nocapture
 # Windows: list the current displays, which ones are virtual, and the main monitor's mode (read-only, changes nothing)
 cargo test --lib list_displays -- --ignored --nocapture
+# Unlocked Windows 10 2004+: check black and custom covers over a test window. DXGI and hit testing see the window underneath. No input blocking
+cargo test --lib privacy_screen_is_not_captured -- --ignored --nocapture
 # macOS privacy mode: blank the main display for a second, read back black and restored; the capture doesn't change
 # while it's blank (needs Screen Recording). The local screen goes black briefly
 cargo test --lib blanks_and_restores -- --ignored --nocapture
@@ -102,7 +109,13 @@ cargo run --release --example encode_bench
 # macOS: log of the helper that pauses AirDrop during remote control (src/awdl/helper.c, runs as root). While it pauses, `ifconfig awdl0` shows no UP flag
 # (cargo test --lib awdl runs the embedded helper as an ordinary user and only checks the protocol: without root it can't take awdl0 down)
 log stream --predicate 'subsystem == "app.airhand.awdl"' --level debug
+
+# macOS login item (#194): run the packaged Airhand.app from Applications, then leave only the menu bar icon.
+# Look for bursts of reads every ~2 seconds: there should be none. Repeat with Settings → This device open and idle.
+sudo fs_usage -w -f filesys -t 30 backgroundtaskmanagementd | grep -F 'Contents/MacOS/airhand'
 ```
+
+Turn off Airhand under Open at Login in macOS System Settings. Switch back to Settings → This device in Airhand and check that the switch turns off and stays off after restarting Airhand. `npm run tauri dev` doesn't run from an app bundle, so it can't exercise login items.
 
 Use release builds when judging smoothness or A/V sync: if the host falls back to CPU scaling, a debug build can take about 0.5 s per frame to shrink 4K to 1080p.
 
@@ -132,6 +145,10 @@ The WebSocket protocol between the console and the controller service (the same 
 
 ## Linux / WSL
 
+In a logged-in Wayland desktop, run `cargo test --lib wayland_capture -- --ignored --nocapture` from `client/src-tauri/` and approve a monitor in the system dialog. The test prints the granted devices and first frame size without sending input. With the local relay running, use `cargo test --lib e2e_roundtrip -- --ignored --nocapture` on the same desktop to check authorization, encoding and delivery (clipboard checks are skipped on Wayland). With a separate controller, check that cancelling does not trigger repeated prompts, pointer coordinates work on scaled displays and stopping sharing from the desktop disconnects the controller.
+
+`cargo test --lib portal_restore -- --ignored` uses a private `dbus-daemon` and mock portal to check persistence options and token rotation. `cargo test --lib wlr_headless -- --ignored` requires `sway` and `swaymsg`. It checks dual monitors, scaling, view-only access, keyboard and pointer input and layout changes on its own headless desktop without controlling your current desktop.
+
 `bash client/scripts/linux-test.sh` runs all of the tests above (unit, X11 capture and input injection, audio loopback, end to end, frontend). The X11 tests open fullscreen windows and inject input, so the script starts its own Xvfb screen and leaves your desktop alone; audio tests are skipped without PulseAudio / PipeWire. It needs `sudo apt install xvfb x11-apps`.
 
 On Windows you can use WSL2 (tested on Ubuntu 24.04; WSLg ships with PulseAudio):
@@ -143,7 +160,7 @@ cd ~/airhand && bash client/scripts/linux-test.sh
 ```
 
 - The console works in WSLg: `AIRHAND_DEV_CONTROLLER=1 npm run tauri dev` opens it on the Windows desktop
-- To run a host: `Xvfb :99 &`, then `DISPLAY=:99 cargo run --example headless_host` (WSLg's own desktop is Wayland)
+- To run a host: `Xvfb :99 &`, then `XDG_SESSION_TYPE=x11 WAYLAND_DISPLAY= DISPLAY=:99 cargo run --example headless_host` (WSLg's own desktop is Wayland)
 - WSL2 uses NAT networking by default: Windows programs reach a server inside WSL through WSL's IP (`ip addr show eth0`), e.g. `AIRHAND_SERVER=172.30.x.x:4433`
 
 ## Conventions
