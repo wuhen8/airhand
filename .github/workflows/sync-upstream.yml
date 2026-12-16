@@ -5,8 +5,13 @@
 #   2. 上游每发布一个 Release（vX.Y.Z 或 vX.Y.Z-rc.N），等对应的 tag 已经在 main 的历史里之后，
 #      在本仓库推一个同名 tag，Release 工作流就会像上游发版那样构建全部平台。
 #
-# 本仓库不需要保存任何上游凭据：上游是公开仓库，直接 fetch；推送到本仓库用 GITHUB_TOKEN。
-# 构建用的环境变量（AIRHAND_SERVER / AIRHAND_SERVER_FP）保存在本仓库的 Variables 里，和这里无关。
+# 需要配置：
+#   Secret SYNC_PAT：有 Contents: Read and write 权限的 PAT（或 GitHub App token）。
+#     用 GITHUB_TOKEN 推的 tag 不会触发 Release 工作流（GitHub 规定 GITHUB_TOKEN 产生的事件不会再触发其它工作流），
+#     所以 checkout 用这个 token；没配时退回 GITHUB_TOKEN，合并照常，但推的 tag 不会自动开始构建。
+#   Variable SYNC_SINCE（可选）：只发布这个时间之后上游发布的版本（ISO-8601）。留空则以本仓库已经发过的
+#     最新上游版本的发布时间为起点（已有的版本跳过，比它晚发布又还没发过的会被补上）。
+#   构建用的环境变量（AIRHAND_SERVER / AIRHAND_SERVER_FP）保存在本仓库的 Variables 里，和这里无关。
 name: Sync upstream
 
 on:
@@ -20,7 +25,7 @@ on:
         type: boolean
         default: true
       since:
-        description: "只发布这个时间之后上游发布的版本（ISO-8601，留空用仓库变量 SYNC_SINCE 或首次运行时间）"
+        description: "只发布这个时间之后上游发布的版本（ISO-8601，留空用仓库变量 SYNC_SINCE 或本仓库最新已发版本的发布时间）"
         type: string
         required: false
         default: ""
@@ -28,13 +33,15 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: sync-upstream
-  cancel-in-progress: false
-
 env:
   UPSTREAM_REPO: sqlpxc/airhand
   UPSTREAM_URL: https://github.com/sqlpxc/airhand.git
+  # 仓库变量要通过 vars 上下文拿：GITHUB_TOKEN 没有读 Actions Variables API 的权限，
+  # 用 gh api 读会 403 被 || true 吞掉，结果每次都按“首次运行”把起点设成当前时间，永远匹配不到任何版本
+  SYNC_SINCE: ${{ vars.SYNC_SINCE }}
+
+# 原来这里有 workflow 级 concurrency（固定 group + cancel-in-progress: false）：GitHub 会把 pending 的 run
+# 挂成永远 queued 又 cancel 不掉的幽灵状态（12-15 的 #1 就是），本工作流一天最多一次、也很短，不需要它
 
 jobs:
   sync:
@@ -45,8 +52,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-          # 用 GITHUB_TOKEN 推送；它推的提交不会再次触发工作流，避免循环
-          token: ${{ github.token }}
+          # 推 main / tag 用它；GITHUB_TOKEN 推的 ref 不会触发 Release 等后续工作流
+          token: ${{ secrets.SYNC_PAT || github.token }}
 
       - name: Merge upstream main
         id: merge
@@ -64,7 +71,14 @@ jobs:
             if ! git merge --no-edit upstream/main; then
               echo "::warning::Merge conflicted; resetting main to upstream/main instead."
               git merge --abort || true
+              # 对齐上游时不能把本仓库独有的文件（本工作流）删掉
+              keep="$(git diff --name-only --diff-filter=A upstream/main "$before")"
               git reset --hard upstream/main
+              if [ -n "$keep" ]; then
+                # shellcheck disable=SC2086
+                git checkout "$before" -- $keep
+                git commit -m "ci: keep fork-only files after aligning to upstream"
+              fi
             fi
             git push origin HEAD:main
             echo "Merged upstream into main: $before -> $(git rev-parse HEAD)"
@@ -79,12 +93,22 @@ jobs:
           gh api --paginate "repos/$UPSTREAM_REPO/releases?per_page=100" \
             --jq '.[] | select(.draft == false) | [.tag_name, .published_at] | @tsv' > /tmp/upstream-releases.tsv
 
-          # 起点：本工作流第一次运行时，之前的历史版本不补发（否则会把 20 多个旧版本全部重发一遍）。
-          # 起点记在仓库变量里，之后一直沿用；手动触发时可以用输入覆盖。
+          # 本仓库（远端 origin）已有的 tag。不能查本地 refs/tags：前面的 git fetch upstream --tags
+          # 已经把上游的 tag 全拉到本地了，拿本地 ref 判断“本仓库已经发过”会把所有上游 tag 都误判成发过
+          git ls-remote --tags origin \
+            | awk '{ sub("^refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2 }' | sort -u > /tmp/origin-tags.txt
+
+          # 起点优先级：手动触发的 since 输入 > 仓库变量 SYNC_SINCE > 本仓库已发过的最新上游版本的发布时间。
+          # 最后这个兜底不需要手工维护：已经有的版本跳过，比它晚发布的自然会被补上。
           since="${{ inputs.since }}"
           if [ -z "$since" ]; then since="${SYNC_SINCE:-}"; fi
           if [ -z "$since" ]; then
-            since="$(gh api "repos/$GITHUB_REPOSITORY/actions/variables/SYNC_SINCE" --jq .value 2>/dev/null || true)"
+            since="$(awk -F'\t' 'NR == FNR { have[$1] = 1; next } ($1 in have) && $2 > max { max = $2 } END { print max }' \
+              /tmp/origin-tags.txt /tmp/upstream-releases.tsv)"
+          fi
+          if [ -n "$since" ]; then
+            # 统一成 UTC 的 ...Z 格式，下面才能按字符串比较时间
+            since="$(date -u -d "$since" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "$since")"
           fi
           if [ -z "$since" ]; then
             since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -93,13 +117,15 @@ jobs:
           fi
           echo "Publishing upstream releases published after $since."
 
-          grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?\t' /tmp/upstream-releases.tsv \
-            | awk -F'\t' -v since="$since" '$2 > since { print $1 }' | sort -u > /tmp/tags.txt || true
+          # 格式过滤放在 awk 里做：GNU grep -E 不认 '\t' 这个转义（会当成普通字母 t），原来那条 grep 永远匹配不到
+          awk -F'\t' -v since="$since" \
+            '$1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$/ && $2 > since { print $1 }' \
+            /tmp/upstream-releases.tsv | sort -u > /tmp/tags.txt || true
 
           pushed=0
           while read -r tag; do
             [ -n "$tag" ] || continue
-            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if grep -qxF "$tag" /tmp/origin-tags.txt; then
               continue  # 本仓库已经发过
             fi
             if ! git merge-base --is-ancestor "$tag" HEAD; then
