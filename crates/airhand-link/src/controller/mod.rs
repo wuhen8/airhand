@@ -94,7 +94,7 @@ use crate::wire::{read_msg, write_msg};
 use airhand_proto::files::FileMsg;
 use airhand_proto::framing;
 use airhand_proto::handshake::{
-    ControllerIntro, DeviceAction, PublicKey, SEAL_OVERHEAD, SessionMode,
+    ControllerIntro, DeviceAction, PublicKey, RoutePolicy, SEAL_OVERHEAD, SessionMode,
 };
 use airhand_proto::media;
 use airhand_proto::session::{
@@ -168,6 +168,9 @@ pub enum Clip {
 
 /// 本机剪贴板的双向同步（桌面版；实现见客户端的 `clipboard.rs`）。
 pub trait ClipboardSync: Send + 'static {
+    /// 切换观看权限时丢掉上一次同步状态，恢复后只转发新复制的内容。
+    fn reset(&mut self);
+
     /// 每隔 [`CLIPBOARD_POLL`] 调用一次，只取已完成的读取结果；不得执行或等待系统剪贴板 IO。
     fn poll(&mut self) -> Option<Clip>;
     /// 写入被控端复制的文本
@@ -241,6 +244,10 @@ pub enum Command {
     },
     /// 只静音被控端的默认输出，和本机要不要播放声音无关
     HostMute {
+        sid: u32,
+        on: bool,
+    },
+    ViewOnly {
         sid: u32,
         on: bool,
     },
@@ -353,6 +360,7 @@ impl Command {
             | Command::View { sid, .. }
             | Command::Audio { sid, .. }
             | Command::HostMute { sid, .. }
+            | Command::ViewOnly { sid, .. }
             | Command::Mic { sid, .. }
             | Command::Privacy { sid, .. }
             | Command::Extend { sid, .. }
@@ -380,6 +388,9 @@ type Pending = Arc<Mutex<HashMap<u32, oneshot::Sender<Result<SessionGrant, Probl
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectOptions {
+    /// 本次连接的选路偏好。控制端和被控端都在收集候选之前检查仅中转。
+    #[serde(default)]
+    pub route: RoutePolicy,
     /// 重连凭证：之前连上这个控制码时得到的（[`SessionInfo::resume`]），第一次连接时为 `None`
     #[serde(default)]
     pub resume: Option<ResumeToken>,
@@ -406,7 +417,7 @@ pub struct ConnectOptions {
     pub terminal: bool,
     #[serde(default)]
     pub application: bool,
-    /// 仅观看桌面：握手时确定，不能在会话中开启控制。
+    /// 以仅观看开始桌面会话。
     #[serde(default)]
     pub view_only: bool,
     /// 独立扩展屏会话；首次连接和重连都在握手中传入像素尺寸。
@@ -542,6 +553,7 @@ impl ControllerService {
             opts.view,
             opts.privacy && !opts.view_only && opts.extension.is_none(),
         );
+        intro.route = (opts.route != RoutePolicy::Auto).then_some(opts.route);
         intro.mode = match (
             opts.terminal,
             opts.application,
@@ -563,7 +575,9 @@ impl ControllerService {
         let (live, grant, link) = self
             .open_link(code, host_key, pairing.as_deref(), opts.resume, &intro)
             .await?;
-        self.start_session(code, live, grant, link, ui, frontend, opts.terminal)
+        self.start_session(
+            code, live, grant, link, ui, frontend, intro.mode, opts.route,
+        )
     }
 
     /// 只连已配对的设备一次。不建可重连的会话，不接入剪贴板；断线时不能推断成功，也不能重发。
@@ -674,7 +688,8 @@ impl ControllerService {
         link: Established,
         ui: Arc<dyn SessionUi>,
         frontend: Frontend,
-        terminal: bool,
+        session_mode: SessionMode,
+        policy: RoutePolicy,
     ) -> Result<SessionInfo, Problem> {
         let (peer, safety) = (link.peer, link.safety.clone());
         let arrivals = Arc::new(Mutex::new(session::arrivals()));
@@ -696,13 +711,19 @@ impl ControllerService {
             ControllerPeer(Mutex::new(Some((tx.clone(), bulk_tx.clone())))),
             file_streams,
         );
+        let terminal = session_mode == SessionMode::Terminal;
+        let view_only = session_mode == SessionMode::ViewOnly;
+        tx.set_view_only(view_only);
+        files.set_paused(view_only);
         let remote: Arc<Mutex<Option<RemoteOffer>>> = Arc::default();
         // Ping、画面确认：控制数据报，中转上发、直连通着时直连上也发
         let feedback = Arc::new(session::Feedback::new(link.datagrams));
         // 直连：等被控端发来候选地址
         let (offers_tx, offers) = mpsc::channel(4);
         let answer = tx.clone();
+        let diagnostics = direct::controller::Diagnostics::new(policy);
         let direct = direct::controller::run(direct::controller::Session {
+            diagnostics: diagnostics.clone(),
             endpoint: live.endpoint.clone(),
             punch: live.punch.clone(),
             session_id: grant.session_id,
@@ -736,6 +757,7 @@ impl ControllerService {
             feedback: feedback.clone(),
             paths: link.paths,
             direct: session::Direct {
+                diagnostics,
                 offers: offers_tx,
                 task: Box::pin(direct),
             },
@@ -815,6 +837,17 @@ impl ControllerService {
             }
             Command::Audio { sid, enabled } => (sid, ControllerMsg::Audio { enabled }),
             Command::HostMute { sid, on } => (sid, ControllerMsg::HostMute { on }),
+            Command::ViewOnly { sid, on } => {
+                let sessions = self.inner.sessions.lock().unwrap();
+                let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                // 切入立即停止，切出必须等被控端确认。
+                if on {
+                    s.tx.set_view_only(true);
+                    s.files.set_paused(true);
+                    s.mic.on.store(false, Ordering::Relaxed);
+                }
+                return s.tx.send(ControllerMsg::ViewOnly { on });
+            }
             Command::Privacy { sid, on } => (sid, ControllerMsg::Privacy { on }),
             Command::Extend { sid, on } => (sid, ControllerMsg::Extend { on }),
             Command::OrientExtension { sid, landscape } => {
@@ -832,6 +865,9 @@ impl ControllerService {
             Command::Clipboard { sid, text } => {
                 let sessions = self.inner.sessions.lock().unwrap();
                 let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
+                if s.tx.view_only() {
+                    return Ok(());
+                }
                 // 文字取代之前公告的文件
                 s.files.withdraw();
                 send_clipboard(&s.bulk, text);
@@ -1009,7 +1045,7 @@ impl ControllerService {
     pub fn mic(&self, sid: u32, packet: Bytes) -> Result<(), Problem> {
         let sessions = self.inner.sessions.lock().unwrap();
         let s = sessions.get(&sid).ok_or(Problem::NoSession)?;
-        if !s.mic.on.load(Ordering::Relaxed) {
+        if s.tx.view_only() || !s.mic.on.load(Ordering::Relaxed) {
             return Ok(());
         }
         if packet.len() > media::MAX_AUDIO_PACKET || media::AudioHeader::decode(&packet).is_none() {

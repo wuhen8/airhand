@@ -54,7 +54,14 @@ function ThisDevice({ host }: { host: HostState | null }) {
         <h2 id="host-title" className="card-title"><IconMonitor size={21} />{t("host.title")}</h2>
         <span className={`status-pill ${status.tone}`}><span className="dot" />{t(status.label)}</span>
       </header>
-      {name && <p className="host-name ellipsis" title={name}>{name}</p>}
+      <div className="host-access">
+        {name && <p className="host-name ellipsis" title={name}>{name}</p>}
+        {running && host.viewOnly != null && (
+          <button className="text-btn" onClick={() => store.openSettings("host")}>
+            {t(host.viewOnly ? "host.accessView" : "host.accessControl")}
+          </button>
+        )}
+      </div>
       {running && host.controllers.length > 0 && <Controllers host={host} />}
       {running && count > 0 && (
         <>
@@ -103,11 +110,11 @@ function HostAlerts({ host }: { host: HostState }) {
           <span className="alert-text">{t("host.elsewhere")}</span>
         </div>
       )}
-      {host.permissions && (
+      {host.permissions && (!host.viewOnly || host.permissions.screen) && (
         <div className="alert warn stack" role="alert">
           <div className="alert-title">
             <IconWarn size={16} />
-            {t("host.perm.title")}
+            {t(host.viewOnly ? "host.perm.view" : "host.perm.title")}
           </div>
           {host.permissions.screen && (
             <div className="alert-row">
@@ -117,7 +124,7 @@ function HostAlerts({ host }: { host: HostState }) {
               </button>
             </div>
           )}
-          {host.permissions.input && (
+          {host.permissions.input && !host.viewOnly && (
             <div className="alert-row">
               <span>{t("host.perm.input")}</span>
               <button className="ghost-btn small" onClick={() => hostAction({ cmd: "openPermission", pane: "input" })}>
@@ -139,6 +146,7 @@ function HostAlerts({ host }: { host: HostState }) {
 
 function Codes({ host }: { host: HostState }) {
   const t = useT();
+  const primary = useStore((st) => st.servers.length > 1 ? st.servers[0].server : null);
   const { code, pairing } = host;
   const [copied, setCopied] = useState<"code" | "pairing" | "failed" | null>(null);
   useEffect(() => {
@@ -161,6 +169,7 @@ function Codes({ host }: { host: HostState }) {
       <div className="code-main">
         <div className="code-label">
           <span>{t("host.code")}</span>
+          {primary && <span className="field-hint ellipsis" title={primary}>{primary}</span>}
           <button className="icon-btn" title={t("host.newCode")} aria-label={t("host.newCode")} disabled={!code}
             onClick={() => store.setConfirm({ kind: "newCode" })}><IconRefresh size={16} /></button>
         </div>

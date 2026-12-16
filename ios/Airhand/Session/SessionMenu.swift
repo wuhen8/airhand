@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct SessionMenuActions {
+    var closeMenu: () -> Void
     var keyboard: () -> Void
     var fit: () -> Void
     var rotate: (() -> Void)?
@@ -19,7 +20,6 @@ struct SessionMenu: View {
     @Bindable var session: RemoteSession
     let ui: SessionUIState
     let actions: SessionMenuActions
-    @Environment(\.dismiss) private var dismiss
 
     private var computer: Bool { !session.os.isPhone }
 
@@ -28,6 +28,16 @@ struct SessionMenu: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     header
+                    if let locked = session.viewOnlyLocked {
+                        Toggle(isOn: Binding(get: { session.viewOnly }, set: session.setViewOnly)) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(L.t("view_only"), systemImage: "eye")
+                                Text(locked ? session.viewOnlyLabel : L.t("view_only_hint"))
+                                    .font(.footnote).foregroundStyle(Theme.sub)
+                            }
+                        }
+                        .disabled(locked || session.viewOnlyPending || session.phase != .live)
+                    }
                     tiles
                     if let size = session.extensionSize, size.width != size.height, session.extensionState == .on {
                         VStack(alignment: .leading, spacing: 8) {
@@ -48,7 +58,16 @@ struct SessionMenu: View {
                 .padding(.vertical, 12)
             }
             .background(Theme.bg.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
+            .navigationTitle(session.hostName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(action: actions.closeMenu) {
+                        Label(L.t("menu_return"), systemImage: "xmark")
+                    }
+                    .labelStyle(.iconOnly)
+                }
+            }
         }
         .preferredColorScheme(.dark)
     }
@@ -59,15 +78,35 @@ struct SessionMenu: View {
         HStack(spacing: 14) {
             DeviceIcon(os: session.os, size: 48)
             VStack(alignment: .leading, spacing: 4) {
-                Text(session.hostName).font(.title3.weight(.bold)).foregroundStyle(Theme.text).lineLimit(1)
                 Text(statsLine).font(.caption).foregroundStyle(Theme.sub).lineLimit(2)
-                if let s = session.safety {
-                    Label(L.t("session_safety", s), systemImage: "checkmark.shield").font(.caption2).foregroundStyle(Theme.faint)
+                if let stats = session.stats, let details = routeDetails(stats) {
+                    Text(details).font(.caption).foregroundStyle(Theme.sub)
+                }
+                if session.phase == .live, let code = session.safety {
+                    SafetyCodeButton(code: code, remote: session.os).id(code)
                 }
             }
             Spacer(minLength: 0)
         }
-        .padding(.top, 8)
+    }
+
+    private func routeDetails(_ s: Stats) -> String? {
+        var parts: [String] = []
+        switch s.routeState {
+        case "waiting", "punching": parts.append(L.t("route_trying"))
+        case "punchFailed": parts.append(L.t("route_punch_failed"))
+        case "handshakeFailed": parts.append(L.t("route_handshake_failed"))
+        case "relayFaster": parts.append(L.t("route_relay_faster"))
+        case "measuring", "standby": parts.append(L.t("route_standby"))
+        case "lost": parts.append(L.t("route_lost"))
+        case "relayOnly": parts.append(L.t("route_relayOnly"))
+        case "noAnswer", "unavailable": parts.append(L.t("route_unavailable"))
+        default: break
+        }
+        if let family = s.family { parts.append("IPv\(family)") }
+        if let ms = s.directMs { parts.append(L.t("path_direct") + String(format: " %.1f ms", ms)) }
+        if let ms = s.relayMs { parts.append(L.t("path_relayed") + String(format: " %.1f ms", ms)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var statsLine: String {
@@ -216,6 +255,75 @@ struct SessionMenu: View {
         .padding(.horizontal, 16)
         .frame(minHeight: 52)
         .contentShape(Rectangle())
+    }
+}
+
+/// 只显示本端算出的数字，不能把本机的安全码再画到对方一侧，让人误以为已经核对过。
+private struct SafetyCodeButton: View {
+    let code: String
+    let remote: OsKind
+    @State private var showingHelp = false
+
+    var body: some View {
+        Button { showingHelp = true } label: {
+            HStack(spacing: 6) {
+                Label(L.t("session_safety", code), systemImage: "shield")
+                Image(systemName: "info.circle").accessibilityHidden(true)
+            }
+            .font(.footnote.weight(.medium)).monospacedDigit()
+            .foregroundStyle(Theme.c3)
+            .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .accessibilityHint(L.t("safety_title"))
+        .sheet(isPresented: $showingHelp) {
+            NavigationStack {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        Text(L.t("safety_intro"))
+                        Card {
+                            VStack(spacing: 14) {
+                                diagram
+                                Text(L.t("safety_relay")).font(.footnote).foregroundStyle(Theme.sub)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        Text(L.t("safety_check"))
+                        Label(L.t("safety_match"), systemImage: "checkmark.circle.fill").foregroundStyle(Theme.good)
+                        Label(L.t("safety_mismatch"), systemImage: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
+                    }
+                    .padding(20)
+                    .frame(maxWidth: 560)
+                }
+                .background(Theme.bg.ignoresSafeArea())
+                .navigationTitle(L.t("safety_title"))
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(L.t("done")) { showingHelp = false }
+                    }
+                }
+            }
+            .preferredColorScheme(.dark)
+        }
+    }
+
+    private var diagram: some View {
+        let local = device(UIDevice.current.userInterfaceIdiom == .pad ? "ipad" : "iphone", "settings_this_device", code)
+        let peer = device(remote.symbol, "safety_peer", L.t("safety_read_peer"))
+        let lock = Label(L.t("safety_encrypted"), systemImage: "lock.fill").font(.caption).foregroundStyle(Theme.good)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) { local; lock; peer }.fixedSize(horizontal: true, vertical: false)
+            VStack(spacing: 16) { local; lock; peer }
+        }
+    }
+
+    private func device(_ icon: String, _ title: String, _ detail: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.title).foregroundStyle(Theme.c3).accessibilityHidden(true)
+            Text(L.t(title)).font(.caption).foregroundStyle(Theme.sub)
+            Text(detail).font(.headline).monospacedDigit()
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

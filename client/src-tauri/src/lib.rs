@@ -84,6 +84,25 @@ pub struct AppState {
     updater: std::sync::OnceLock<update::Updater>,
     /// 主窗口的外观（见 [`theme`]）
     theme: Mutex<theme::Theme>,
+    /// 控制台关闭再打开时沿用上次的光标设置。
+    software_cursor: AtomicBool,
+}
+
+#[cfg(windows)]
+impl AppState {
+    /// 为所有用户安装时，配置文件只能由服务写。不能把未连接误报成保存成功。
+    fn send_to_service(&self, msg: winsvc::ipc::ToAgent) -> Result<(), Problem> {
+        let connected = self.hub.borrow().service.is_some_and(|s| s.connected);
+        match &self.services.lock().unwrap().host {
+            Some(Hosting::Service(link)) if connected => {
+                link.send(msg);
+                Ok(())
+            }
+            _ => Err(Problem::failed(
+                "the Airhand service isn't reachable from this session",
+            )),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -258,7 +277,9 @@ fn show_console_window(app: &AppHandle) {
         return;
     }
     let app = app.clone();
-    let theme = *app.state::<AppState>().theme.lock().unwrap();
+    let state = app.state::<AppState>();
+    let theme = *state.theme.lock().unwrap();
+    let software_cursor = state.software_cursor.load(Ordering::Relaxed);
     // Windows 上在主线程同步创建 WebView2 可能死锁，放到异步任务中创建
     tauri::async_runtime::spawn(async move {
         let handle = app.clone();
@@ -280,9 +301,9 @@ fn show_console_window(app: &AppHandle) {
         };
         let builder = builder
             .title(console_title())
-            // 首屏就用当前语言和外观（之后语言的切换通过 lang-changed 事件通知，外观由界面自己切换）
+            // WebView 数据目录是临时的，建窗时注入当前语言、外观和软件光标偏好。
             .initialization_script(format!(
-                "window.__AIRHAND_LANG__ = {:?}; window.__AIRHAND_THEME__ = {:?};",
+                "window.__AIRHAND_LANG__ = {:?}; window.__AIRHAND_THEME__ = {:?}; window.__AIRHAND_SOFTWARE_CURSOR__ = {software_cursor};",
                 i18n::current().code(),
                 theme.code()
             ))
@@ -461,6 +482,9 @@ enum Action {
     SetLockOnEnd {
         on: bool,
     },
+    SetViewOnly {
+        on: bool,
+    },
     SetRemoteTerminal {
         on: bool,
     },
@@ -544,6 +568,18 @@ fn do_action(app: &AppHandle, action: Action) {
         Action::SetLockOnEnd { on } => {
             if let Some(h) = &state.services.lock().unwrap().host {
                 h.set_lock_on_end(&state.hub, on);
+            }
+        }
+        Action::SetViewOnly { on } => {
+            if let Some(h) = &state.services.lock().unwrap().host {
+                match h {
+                    Hosting::InProcess(host) => {
+                        let gate = host.gate().clone();
+                        std::thread::spawn(move || gate.set_view_only(on));
+                    }
+                    #[cfg(windows)]
+                    Hosting::Service(link) => link.send(winsvc::ipc::ToAgent::SetViewOnly { on }),
+                }
             }
         }
         Action::SetRemoteTerminal { on } => {
@@ -790,17 +826,7 @@ async fn devices_save(
     // Windows 安装版：配置文件在安装目录里，由服务里的被控端维护（托盘没有写权限），经命名管道交给它写
     #[cfg(windows)]
     if state.service_mode {
-        let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
-        let sv = state.services.lock().unwrap();
-        return match &sv.host {
-            Some(Hosting::Service(link)) if connected => {
-                link.send(winsvc::ipc::ToAgent::SaveDevices { devices: list });
-                Ok(())
-            }
-            _ => Err(Problem::failed(
-                "the Airhand service isn't reachable from this session",
-            )),
-        };
+        return state.send_to_service(winsvc::ipc::ToAgent::SaveDevices { devices: list });
     }
     tauri::async_runtime::spawn_blocking(move || config::save_devices(&list))
         .await
@@ -828,28 +854,18 @@ async fn set_server_config(
 ) -> Result<config::ServerConfig, Problem> {
     let choice = config::ServerChoice::new(&server, &fingerprint)
         .map_err(|e| Problem::failed(format!("{e:#}")))?;
+    if config::relays::contains(&config::relays::current(), &choice.server) {
+        return Err(Problem::failed("duplicate relay server"));
+    }
     // Windows 安装版：配置文件由服务里的被控端维护（托盘没有写权限），经命名管道交给它写、换服务器。
     // 它换好了在状态里告诉托盘，托盘这边（控制台）再换过去（见 winsvc::ipc 的 AgentStatus::server）
     #[cfg(windows)]
     if state.service_mode {
         let mut links = config::watch_link();
-        {
-            let connected = state.hub.borrow().service.is_some_and(|s| s.connected);
-            let sv = state.services.lock().unwrap();
-            match &sv.host {
-                Some(Hosting::Service(link)) if connected => {
-                    link.send(winsvc::ipc::ToAgent::SetServer {
-                        server: choice.server.clone(),
-                        fingerprint: choice.fingerprint.clone(),
-                    })
-                }
-                _ => {
-                    return Err(Problem::failed(
-                        "the Airhand service isn't reachable from this session",
-                    ));
-                }
-            }
-        }
+        state.send_to_service(winsvc::ipc::ToAgent::SetServer {
+            server: choice.server.clone(),
+            fingerprint: choice.fingerprint.clone(),
+        })?;
         let applied = links.wait_for(|l| config::ServerChoice::of(l) == choice);
         if !matches!(
             tokio::time::timeout(Duration::from_secs(5), applied).await,
@@ -868,6 +884,40 @@ async fn set_server_config(
     server_config().await
 }
 
+/// 只改控制端的附加服务器，不触发主服务器的 watch_link 和被控端重连。
+#[tauri::command]
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn set_relays(
+    state: tauri::State<'_, AppState>,
+    mut relays: Vec<config::relays::Relay>,
+) -> Result<config::ServerConfig, Problem> {
+    config::relays::validate(&mut relays, &config::link().server).map_err(Problem::failed)?;
+    #[cfg(windows)]
+    if state.service_mode {
+        let mut changes = config::relays::watch();
+        state.send_to_service(winsvc::ipc::ToAgent::SaveRelays {
+            relays: relays.clone(),
+        })?;
+        let saved = changes.wait_for(|list| {
+            list.len() == relays.len() && list.iter().zip(&relays).all(|(a, b)| a.same_settings(b))
+        });
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), saved).await,
+            Ok(Ok(_))
+        ) {
+            return Err(Problem::failed(
+                "the Airhand service didn't save the relay servers",
+            ));
+        }
+        return server_config().await;
+    }
+    tauri::async_runtime::spawn_blocking(move || config::relays::save(relays))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(Problem::failed)?;
+    server_config().await
+}
+
 /// 主窗口切换界面语言
 #[tauri::command]
 fn set_language(app: AppHandle, lang: Lang) {
@@ -878,6 +928,25 @@ fn set_language(app: AppHandle, lang: Lang) {
 #[tauri::command]
 fn set_theme(app: AppHandle, theme: theme::Theme) {
     apply_theme(&app, theme);
+}
+
+#[tauri::command]
+async fn set_software_cursor(state: tauri::State<'_, AppState>, on: bool) -> Result<(), Problem> {
+    state.software_cursor.store(on, Ordering::Relaxed);
+    #[cfg(windows)]
+    if state.service_mode {
+        if let Some(Hosting::Service(link)) = &state.services.lock().unwrap().host {
+            link.send(winsvc::ipc::ToAgent::SetSoftwareCursor { on });
+            return Ok(());
+        }
+        return Err(Problem::failed(
+            "the Airhand service isn't reachable from this session",
+        ));
+    }
+    tauri::async_runtime::spawn_blocking(move || config::save_software_cursor(on))
+        .await
+        .map_err(Problem::failed)?
+        .map_err(|e| Problem::failed(format!("{e:#}")))
 }
 
 /// 只在打开设置 → 本机时列举显卡，不在主线程或每次刷新被控端状态时做。
@@ -1156,6 +1225,7 @@ pub fn run() {
             console: Default::default(),
             updater: Default::default(),
             theme: Mutex::new(config::settings().theme),
+            software_cursor: AtomicBool::new(config::settings().software_cursor),
         })
         // 控制台的麦克风（把本机的麦克风发给对方，见 client/src/lib/mic.ts）：用户在连接里打开了才会用到，
         // 直接允许，不再弹 WebView 自己的询问（控制台的数据目录是临时的，不然每次打开控制台都要问一遍）
@@ -1167,6 +1237,7 @@ pub fn run() {
             console_url,
             set_language,
             set_theme,
+            set_software_cursor,
             host_state,
             read_terminal,
             virtual_display_gpus,
@@ -1183,6 +1254,7 @@ pub fn run() {
             devices_save,
             server_config,
             set_server_config,
+            set_relays,
             update_status,
             update_check,
             update_install,

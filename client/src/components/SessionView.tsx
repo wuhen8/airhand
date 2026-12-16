@@ -47,6 +47,7 @@ import {
   IconWarn,
 } from "./Icons";
 import { Popover } from "./Popover";
+import { RouteIndicator } from "./Route";
 import { SessionOverlay } from "./SessionOverlay";
 import { ShortcutPicker, SystemShortcuts } from "./SystemShortcuts";
 import { FullscreenControls, SessionToolbar } from "./SessionToolbar";
@@ -149,6 +150,12 @@ export function SessionView({ s }: { s: RemoteSession }) {
   useEffect(() => {
     if (!s.virtualDisplay && menu === "virtualDisplay") setMenu(null);
   }, [s.virtualDisplay, menu]);
+  useEffect(() => {
+    if (s.viewOnly) {
+      setMenu(null);
+      setDropping(false);
+    }
+  }, [s.viewOnly]);
   const [toast, setToast] = useState<string | null>(null);
   // 这里接着的手柄（接上、拔掉时刷新）
   useSyncExternalStore(gamepads.subscribe, gamepads.getVersion);
@@ -257,11 +264,6 @@ export function SessionView({ s }: { s: RemoteSession }) {
                 <span>{Math.round(st.fps)} fps</span>
                 <span>{fmtKbps(st.kbps)}</span>
                 <span className={`rtt ${rttClass}`}>{rtt != null ? `${rtt} ms` : "— ms"}</span>
-                {st.direct !== null && (
-                  <span className="muted" title={t("session.pathTitle")}>
-                    {st.direct ? t("session.direct") : t("session.relayed")}
-                  </span>
-                )}
                 {s.syncActive && s.syncStats.videoDelayMs >= 5 && (
                   <span className="muted" title={t("session.syncTitle")}>
                     {t("session.sync", { ms: Math.round(s.syncStats.videoDelayMs) })}
@@ -277,6 +279,7 @@ export function SessionView({ s }: { s: RemoteSession }) {
               <span className="muted">{sessionStateText(s)}</span>
             )}
           </div>
+          {live && st.direct !== null && <RouteIndicator direct={st.direct} route={st.route} target={s} />}
           {s.encoder && live && (
             <span className={`tag ${s.encoder.hardware ? "hw" : ""}`} title={s.encoder.name}>
               <IconCpu size={13} />
@@ -289,10 +292,23 @@ export function SessionView({ s }: { s: RemoteSession }) {
 
         <div className="tb-right">
           <SystemShortcuts s={s} screen={s.screen} fullscreen={immersive} />
-          {s.viewOnly && <span className="badge" title={t("connect.viewOnlyTip")}><IconEye size={16} />{t("connect.viewOnly")}</span>}
+          {live && s.viewOnlyLocked === false ? (
+            <button type="button" className={`tb-btn ${s.viewOnly ? "" : "icon"}`}
+              aria-pressed={s.viewOnly} aria-label={t("connect.viewOnly")} disabled={s.viewOnlyPending}
+              title={t(s.viewOnly ? "session.resumeControl" : "session.watchOnly")}
+              onClick={() => { s.setViewOnly(!s.viewOnly); closeMenu(); }}>
+              <IconEye size={18} />
+              {s.viewOnly && <span>{t("connect.viewOnly")}</span>}
+            </button>
+          ) : s.viewOnly && (
+            <span className="badge" role="status"
+              title={t(s.hostPlatform === "ios" ? "notice.iosViewOnly" : "connect.viewOnlyTip")}>
+              <IconEye size={16} />{t(s.viewOnlyLocked ? "session.watchLocked" : "connect.viewOnly")}
+            </span>
+          )}
           {live && s.mode === "desktop" && s.hostPlatform === "windows" && (
             <button className="tb-btn icon" title={t("apps.alongside")} aria-label={t("apps.alongside")}
-              onClick={() => void openSession(s.code, s.settings, { mode: "application" })}>
+              onClick={() => void openSession(s.code, s.settings, { mode: "application", server: s.server })}>
               <IconAppWindow size={18} />
             </button>
           )}
@@ -837,9 +853,11 @@ export function SessionView({ s }: { s: RemoteSession }) {
   );
 }
 
-/** 鼠标菜单：三种模式（点了马上生效，游戏模式马上锁定指针），画面里有光标时显不显示本机光标，怎么放开鼠标 */
+/** 鼠标菜单：三种模式、本机光标的绘制和显示方式、怎么放开鼠标 */
 function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
   const localCursor = useStore((st) => st.localCursor);
+  const softwareCursor = useStore((st) => st.softwareCursor);
+  const softwareHint = useId();
   const game = s.mouseMode === "game";
   return (
     <Dropdown onClose={onClose} className="mouse-menu">
@@ -865,6 +883,21 @@ function MouseMenu({ s, onClose }: { s: RemoteSession; onClose: () => void }) {
         );
       })}
       <div className="dd-sep" />
+      <label className={`dd-item toggle ${game ? "disabled" : ""}`}>
+        <span>
+          {t("mouse.softwareCursor")}
+          <span id={softwareHint} className="muted small block">{t("mouse.softwareCursor.hint")}</span>
+        </span>
+        <input
+          type="checkbox"
+          className="switch"
+          aria-label={t("mouse.softwareCursor")}
+          aria-describedby={softwareHint}
+          checked={softwareCursor}
+          disabled={game}
+          onChange={(e) => store.setSoftwareCursor(e.target.checked)}
+        />
+      </label>
       <label className={`dd-item toggle ${game ? "disabled" : ""}`}>
         <span>
           {t("mouse.localCursor")}

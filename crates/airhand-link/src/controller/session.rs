@@ -34,6 +34,7 @@ use tracing::{debug, info, warn};
 use super::{CLIPBOARD_POLL, Clip, ClipboardSync, send_clipboard};
 use crate::Problem;
 use crate::clock::now_us;
+use crate::direct::controller::{Diagnostics, RouteStats};
 use crate::files::{Files, LocalFs, RemoteOffer};
 use crate::tasks::OwnedTask;
 use airhand_proto::files::{FileEntry, FileError};
@@ -290,6 +291,7 @@ pub enum SessionEvent {
         frames: u64,
         /// 被控端当前选用直连传输画面、声音（不表示控制消息、文件也只走这条路）
         direct: bool,
+        route: RouteStats,
     },
     /// 被控端发来的提示，由控制台按自己的界面语言显示
     Notice { notice: NoticeView },
@@ -315,6 +317,7 @@ pub enum SessionEvent {
     },
     /// 本会话请求静音被控端的状态；不支持时不发
     HostMute { on: bool, failed: bool },
+    ViewOnly { on: bool, locked: bool },
     VirtualDisplay {
         status: Option<VirtualDisplayStatus>,
     },
@@ -479,7 +482,7 @@ impl Stats {
         self.skipped = 0;
     }
 
-    fn event(&self, direct: bool) -> SessionEvent {
+    fn event(&self, direct: bool, diagnostics: &Diagnostics) -> SessionEvent {
         SessionEvent::Stats {
             fps: self.fps,
             kbps: self.kbps,
@@ -490,6 +493,7 @@ impl Stats {
             height: self.h,
             frames: self.total,
             direct,
+            route: diagnostics.snapshot(direct),
         }
     }
 }
@@ -577,6 +581,7 @@ pub(super) struct SessionIo {
 
 /// 会话的直连任务（[`crate::direct::controller`]）：被控端发来的候选地址交给它
 pub(super) struct Direct {
+    pub diagnostics: Diagnostics,
     pub offers: mpsc::Sender<DirectOffer>,
     pub task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 }
@@ -608,10 +613,12 @@ pub(super) async fn run(
         arrivals,
         feedback,
         paths,
-        direct: Direct {
-            offers,
-            task: direct_task,
-        },
+        direct:
+            Direct {
+                diagnostics,
+                offers,
+                task: direct_task,
+            },
         mic: (session_id, mut mic_rx, mut mic_sealer),
         files: (files, _files_task),
         remote,
@@ -660,7 +667,7 @@ pub(super) async fn run(
     let st = stats.clone();
     let reporter_stats = stats.clone();
     let clip_in = local_clip.clone();
-    let keyframe_tx = tx.clone();
+    let control_tx = tx.clone();
     // 按着的手柄隔一会儿再告诉被控端一次：它丢掉了晚到的输入、把手柄放回原位的话，这样就又按上了（见 queue 的 Pads）
     let pads_tx = tx.clone();
     let pads = async move {
@@ -675,6 +682,7 @@ pub(super) async fn run(
     let acker = feedback.clone();
     let video_stats = recv.video_stats();
     let reporter_feedback = feedback.clone();
+    let host_reports = diagnostics.clone();
     let reader = async move {
         let mut cursor = super::cursor::CursorReceiver::default();
         // 没有选路通知的被控端只能按帧推断。收到首次通知后，旧路的在途帧（包括其他屏）不能再改选路。
@@ -732,7 +740,7 @@ pub(super) async fn run(
                         Video::Lost { decoded } => acker.lost(stream, decoded),
                         // 被控端在这一帧之后发过关键帧就不用再编了
                         Video::Keyframe { after } => {
-                            keyframe_tx.send(ControllerMsg::RequestKeyframe { after, stream })?;
+                            control_tx.send(ControllerMsg::RequestKeyframe { after, stream })?;
                         }
                         Video::Frame(_) => unreachable!("delivered as FromHost::Video"),
                     }
@@ -825,6 +833,20 @@ pub(super) async fn run(
                 }
                 // 对方版本新增的提示：不显示
                 HostMsg::Notice(None) => debug!(sid, "skipping a notice from a newer host"),
+                HostMsg::ViewOnly { on, locked } => {
+                    let on = control_tx.set_view_only(on || locked);
+                    if (on || files_in.paused())
+                        && let Some((clip, _)) = &clip_in
+                    {
+                        clip.lock().unwrap().reset();
+                    }
+                    files_in.set_paused(on);
+                    if on {
+                        remote.lock().unwrap().take();
+                    }
+                    let _ = out.event(SessionEvent::ViewOnly { on, locked });
+                }
+                HostMsg::Clipboard { .. } if files_in.paused() => {}
                 HostMsg::Clipboard { text } => {
                     // 文字取代被控端之前公告的文件
                     files_in.remote_cleared();
@@ -905,6 +927,7 @@ pub(super) async fn run(
                     path_announced = true;
                     media_paths.set_media(if direct { Via::Direct } else { Via::Relay });
                 }
+                HostMsg::PathReport(report) => host_reports.report(report),
                 HostMsg::Mic { state, detail } => {
                     // 对方版本新增的状态：不知道能不能接，当作不支持（界面不显示麦克风）
                     let state = if state.is_known() {
@@ -1055,7 +1078,7 @@ pub(super) async fn run(
                         s.finish_interval(now.duration_since(prev));
                     }
                 }
-                s.event(media.borrow_and_update().is_some())
+                s.event(media.borrow_and_update().is_some(), &diagnostics)
             };
             out.event(event).map_err(|_| ui_closed())?;
             if periodic {
@@ -1097,11 +1120,14 @@ pub(super) async fn run(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
+            if files_out.paused() {
+                continue;
+            }
             // poll 只取后台读任务已完成的结果，锁内不执行或等待剪贴板 IO。
             let got = clip.lock().unwrap().poll();
             // 关闭同步时也要消费变化，否则重新打开时会把旧内容发过去
             let Some(got) = got else { continue };
-            if !enabled.load(Ordering::Relaxed) {
+            if files_out.paused() || !enabled.load(Ordering::Relaxed) {
                 continue;
             }
             match got {
@@ -1248,7 +1274,7 @@ mod tests {
                 kbps,
                 direct: path,
                 ..
-            } = stats.event(direct)
+            } = stats.event(direct, &Diagnostics::new(Default::default()))
             else {
                 unreachable!()
             };
@@ -1476,6 +1502,14 @@ mod tests {
             .unwrap(),
             json!({"type": "hostMute", "on": true, "failed": false})
         );
+        assert_eq!(
+            serde_json::to_value(SessionEvent::ViewOnly {
+                on: true,
+                locked: false
+            })
+            .unwrap(),
+            json!({ "type": "viewOnly", "on": true, "locked": false })
+        );
         let c = SessionEvent::Clipboard { text: "hi".into() };
         assert_eq!(
             serde_json::to_value(&c).unwrap(),
@@ -1547,6 +1581,7 @@ mod tests {
             height: 1,
             frames: 2,
             direct: true,
+            route: Diagnostics::new(Default::default()).snapshot(true),
         };
         let sv = serde_json::to_value(&s).unwrap();
         assert_eq!(sv["rttMs"], json!(null));

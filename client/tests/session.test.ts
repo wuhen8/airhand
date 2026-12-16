@@ -10,6 +10,8 @@ import { fitSize, stricter, viewMaxShort } from "../src/lib/fit.ts";
 import * as media from "../src/lib/media.ts";
 import { hitTest, layoutTiles, placeDisplays } from "../src/lib/screens.ts";
 import { RemoteInput } from "../src/lib/input.ts";
+import { LocalCursor } from "../src/lib/cursor.ts";
+import { sameDevice } from "../src/lib/devices.ts";
 
 /** 沙箱里建的对象原型不同，按 JSON 比较 */
 const plain = (v: unknown) => JSON.parse(JSON.stringify(v));
@@ -53,10 +55,11 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   let resolve: (value: any) => void = () => {};
   const calls: any[] = [];
   const timers: (() => void)[] = [];
-  const storeState: any = { enhance: "off", decoders: ["h264"] };
+  const storeState: any = { enhance: "off", decoders: ["h264"], softwareCursor: false };
   const sandbox: any = { console, performance, clearTimeout, setTimeout, queueMicrotask, ConnectionAttempt, oriented,
     fitSize, stricter, viewMaxShort, renderPlan, media, hitTest, layoutTiles, placeDisplays, RemoteInput, devicePixelRatio: 1,
     codecUsable: () => true, bestCodec: () => "h264",
+    RECOVERS: { captureRecovered: "captureFailed", audioRecovered: "audioFailed" },
     store: { get: () => storeState },
     // 手柄：记下交给了哪个会话、震动、要重发
     MAX_PADS: 4,
@@ -77,7 +80,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
           c.cmd === "settings" || c.cmd === "virtualDisplay" ? [c.cmd, c.sid, c.settings]
           : c.cmd === "mic" ? [c.cmd, c.sid, c.enabled]
           : c.cmd === "orientExtension" ? [c.cmd, c.sid, c.landscape]
-          : c.cmd === "privacy" || c.cmd === "extend" || c.cmd === "hostMute" ? [c.cmd, c.sid, c.on]
+          : c.cmd === "privacy" || c.cmd === "extend" || c.cmd === "hostMute" || c.cmd === "viewOnly" ? [c.cmd, c.sid, c.on]
           : c.cmd === "view" ? [c.cmd, c.sid, plain(c.streams)]
           : c.cmd === "application" ? [c.cmd, c.sid, c.window]
           : [c.cmd, c.sid],
@@ -90,6 +93,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
   vm.runInNewContext(js, sandbox);
   const session = Object.create(sandbox.RemoteSession.prototype);
   Object.assign(session, {
+    link: sandbox.api, server: "a:4433",
     attempt: new ConnectionAttempt(), disposed: false, sid: null, state: "connecting", mode: "desktop", settings: {},
     mainVideo: "active", videoMode: "active",
     sentView: null, viewAt: -Infinity, viewport: null, displays: [], currentDisplay: 0,
@@ -97,7 +101,7 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
     // 第 0 路的 canvas（构造函数里建的）；之后要的假的 canvas 由 newCanvas 建（记着它在哪个窗口里）
     canvases: [fakeCanvas()], canvasHome: [null], screen: { style: {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
     newCanvas(home: any) { const c: any = fakeCanvas(); c.home = home; return c; },
-    popouts: new Map(), opening: new Map(), cursorCss: new WeakMap(),
+    popouts: new Map(), opening: new Map(),
     view: { setSync() {}, setAudio() {}, setLayout() {}, dispose() {}, addCanvas() {}, requestKeyframe() { calls.push(["keyframe"]); } },
     frames: [{ w: 16, h: 9 }],
     input: { reset() {} },
@@ -105,14 +109,15 @@ function sessionHarness(connect?: (code: string, resume: any, opts: any, clipboa
     onlineAt: -1, attemptAt: 0, retries: 0, dismissedTips: new Set(),
     emit() {}, syncAudio() {}, syncMic() {}, applySyncState() {}, onConnected() { calls.push("connected"); },
   });
+  session.input.cursor = new LocalCursor(session.screen);
   // 也可以走真正的构造函数和输入队列。
-  const create = (mode: string) => {
+  const create = (mode: string, target = { server: "a:4433", link: sandbox.api }) => {
     sandbox.document = { createElement: () => Object.assign(new EventTarget(), fakeCanvas(), { appendChild() {}, focus() {} }) };
     sandbox.ViewScroll = class { detach() {} };
     sandbox.AudioOutput = class { enable() {} disable() {} };
     sandbox.MicCapture = class {};
     sandbox.api.view = () => session.view;
-    return new sandbox.RemoteSession("123456", {}, { mouse: "game" }, null, mode);
+    return new sandbox.RemoteSession(target, "123456", {}, { mouse: "game" }, null, mode);
   };
   return { session, create, calls, timers, store: storeState, event: (ev: any) => sink(ev), resolve: () => resolve({ sid: 7, resume: [], hostName: "host", hostOs: "Android" }) };
 }
@@ -566,6 +571,77 @@ test("本地缩放的倍率限制在最小和最大一档之间，不是数的�
 
 const granted = { sid: 7, resume: [9], hostName: "host", hostOs: "Windows", hostKey: "ab".repeat(32), safety: "123-456" };
 
+test("选路偏好随握手发送，下一次重连才生效并清空上次的诊断", async () => {
+  const attempts: string[] = [];
+  const h = sessionHarness(async (_code, _resume, opts) => {
+    attempts.push(opts.route);
+    return granted;
+  });
+  const s = h.create("desktop");
+  h.store.route = "preferDirect";
+  await s.start();
+  const route = { policy: "preferDirect", state: "handshakeFailed", round: 2 };
+  h.event({ type: "stats", direct: false, route });
+  assert.equal(s.stats.direct, false);
+  assert.equal(s.stats.route, route);
+  h.store.route = "relayOnly";
+  assert.deepEqual(attempts, ["preferDirect"]);
+  h.event({ type: "closed", reason: { kind: "serverLost" }, retry: true });
+  await s.start();
+  assert.deepEqual(attempts, ["preferDirect", "relayOnly"]);
+  assert.equal(s.stats.direct, null);
+  assert.equal(s.stats.route, undefined);
+  s.dispose();
+});
+
+function loadStore(prefs: Map<string, string>, extra: object = {}) {
+  const source = fs.readFileSync(new URL("../src/lib/store.ts", import.meta.url), "utf8")
+    .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
+  return vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nstore", {
+    DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
+    localStorage: { getItem: (k: string) => prefs.get(k), setItem: (k: string, v: string) => prefs.set(k, v) },
+    api: {}, ...extra,
+  });
+}
+
+test("选路偏好保存在控制端，未知值回退到自动", () => {
+  const prefs = new Map<string, string>();
+  const load = () => loadStore(prefs);
+  assert.equal(load().get().route, "auto");
+  for (const policy of ["preferDirect", "relayOnly", "auto"]) {
+    load().setRoute(policy);
+    assert.equal(load().get().route, policy);
+  }
+  prefs.set("airhand.route", "invalid");
+  assert.equal(load().get().route, "auto");
+});
+
+test("软件光标默认关闭，浏览器和桌面版分别保存，切换立即刷新所有桌面会话", () => {
+  const prefs = new Map<string, string>();
+  const web = loadStore(prefs);
+  assert.equal(web.get().softwareCursor, false);
+  const refreshed: number[] = [];
+  for (const id of [1, 2]) {
+    web.add({ id, kind: "desktop", setVisible() {}, setForeground() {}, refreshCursor() { refreshed.push(id); } });
+  }
+  web.setSoftwareCursor(true);
+  web.setSoftwareCursor(true);
+  assert.deepEqual(refreshed, [1, 2]);
+  assert.equal(loadStore(prefs).get().softwareCursor, true);
+  const saved: boolean[] = [];
+  const desktop = loadStore(prefs, {
+    __AIRHAND_SOFTWARE_CURSOR__: false,
+    api: { async saveSoftwareCursor(on: boolean) { saved.push(on); } },
+  });
+  assert.equal(desktop.get().softwareCursor, false, "桌面版优先读取配置而不是 localStorage");
+  desktop.setSoftwareCursor(true);
+  desktop.setSoftwareCursor(false);
+  assert.deepEqual(saved, [true, false]);
+  assert.equal(loadStore(prefs).get().softwareCursor, true);
+  web.setSoftwareCursor(false);
+  assert.equal(loadStore(prefs).get().softwareCursor, false);
+});
+
 test("系统快捷键默认仅全屏，窗口接管只属于当前连接，不能操作时也不占用本机快捷键", () => {
   const h = sessionHarness();
   const s = h.create("desktop");
@@ -650,6 +726,65 @@ test("仅观看：主画面、弹出窗口、快捷键、手柄、剪贴板都�
   assert.deepEqual(new Set(h.calls.map(([cmd]) => cmd)), new Set(["view", "audio", "settings", "disconnect"]));
 });
 
+test("会话内切换仅观看：立即收回输入，等对方确认才恢复，不能绕过本机限制", async () => {
+  const h = sessionHarness(async () => granted);
+  const s = h.create("desktop");
+  await s.start();
+  h.event({ type: "hello", hostname: "PC", os: "Windows", platform: "windows", displays: [], current: 0,
+    shown: [0], maxStreams: 1, actions: [], codecs: ["h264"] });
+  s.setInteractive(true);
+  s.setViewOnly(true);
+  assert.equal(s.viewOnly, false); // 对方还没声明支持
+  h.event({ type: "viewOnly", on: false, locked: false });
+  h.event({ type: "clipboardFiles", clip: 3, items: [] });
+  h.event({ type: "hostMute", on: true, failed: false });
+  s.setViewOnly(true);
+  assert.equal(s.viewOnly, true);
+  assert.equal(s.input.interactive, false);
+  assert.equal(s.canCaptureKeyboard, false);
+  assert.equal(s.clipboardSync, false);
+  assert.equal(s.remoteFiles, null);
+  assert.equal(s.hostMute, null);
+  s.sendText("blocked");
+  h.event({ type: "viewOnly", on: true, locked: false });
+  s.setViewOnly(false);
+  assert.equal(s.input.interactive, false);
+  h.event({ type: "viewOnly", on: false, locked: false });
+  assert.equal(s.input.interactive, true);
+  assert.equal(s.clipboardSync, true);
+  h.event({ type: "viewOnly", on: true, locked: true });
+  s.setViewOnly(false);
+  assert.equal(s.input.interactive, false);
+  assert.equal(s.sid, granted.sid);
+  assert.deepEqual(h.calls.filter(([cmd]) => cmd === "viewOnly" || cmd === "input" || cmd === "disconnect"),
+    [["viewOnly", 7, true], ["viewOnly", 7, false]]);
+  s.dispose();
+});
+
+test("以仅观看连接后可切回控制，解除本机限制本身不会恢复控制，重连沿用最后的选择", async () => {
+  const modes: boolean[] = [];
+  const h = sessionHarness(async (_code, _resume, opts) => {
+    modes.push(!!opts.viewOnly);
+    return granted;
+  });
+  const s = h.create("viewOnly");
+  await s.start();
+  h.event({ type: "hello", hostname: "PC", os: "Windows", platform: "windows", displays: [], current: 0,
+    shown: [0], maxStreams: 1, actions: [], codecs: ["h264"] });
+  h.event({ type: "viewOnly", on: true, locked: true });
+  h.event({ type: "viewOnly", on: true, locked: false });
+  assert.equal(s.canCaptureKeyboard, false);
+  s.setViewOnly(false);
+  assert.equal(s.canCaptureKeyboard, false);
+  h.event({ type: "viewOnly", on: false, locked: false });
+  assert.equal(s.canCaptureKeyboard, true);
+  h.event({ type: "closed", reason: { kind: "serverLost" }, retry: true });
+  await s.start();
+  assert.deepEqual(modes, [true, false]);
+  assert.equal(s.viewOnlyLocked, null);
+  s.dispose();
+});
+
 test("开始时的画质和要不要声音在连接选项里（对方在握手里就知道），连上之后不再另外发", async () => {
   let opts: any;
   const h = sessionHarness(async (_code, _resume, o) => {
@@ -725,12 +860,90 @@ test("后台限速：按当前画质计算整数 kbps，不低于协议下限，
   }
 });
 
-test("控制台最小化时暂停视频，不切换前台会话；恢复到总览时恢复各自画质并要关键帧", () => {
+function storeHarness(api: object = {}) {
   const source = fs.readFileSync(new URL("../src/lib/store.ts", import.meta.url), "utf8")
     .replace(/^import[\s\S]*?from "[^"]+";\r?\n/gm, "");
-  const store = vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\nstore", {
+  return vm.runInNewContext(stripTypeScriptTypes(source).replace(/\bexport\s+/g, "") + "\n({store, observeServer, selectedRelay, visibleRelay})", {
+    api, sameDevice,
     DEFAULT_PRESET: "balanced", TOOLBAR_EDGES: [], ENHANCE_LEVELS: [], SCROLL_STYLES: [],
   });
+}
+
+test("两个服务器分配相同控制码、sid：切换主页不迁移标签，状态、上线通知、命令和重连按原服务器路由", async () => {
+  const h = sessionHarness();
+  const fakeLink = () => {
+    const sent: any[] = [];
+    const link = {
+      sent, connects: 0, disposed: false,
+      status: (_s: any) => {}, online: (_code: number) => {},
+      serverStatus: async () => ({ state: "connecting" }),
+      onServerStatus(cb: (s: any) => void) { link.status = cb; return () => {}; },
+      onHostOnline(cb: (code: number) => void) { link.online = cb; return () => {}; },
+      view: () => h.session.view,
+      async connect() { link.connects++; return granted; },
+      async command(c: any) { sent.push(c); },
+      dispose() { link.disposed = true; },
+    };
+    return link;
+  };
+  const a = fakeLink(), b = fakeLink();
+  let opens = 0;
+  const { store, observeServer, selectedRelay, visibleRelay } = storeHarness(Object.assign(a, {
+    serverSettings: { open(server: string) { opens++; assert.equal(server, "b:4433"); return b; } },
+  }));
+  observeServer(a);
+  const app = { server: "a:4433" };
+  const cfg = { ...app, fingerprint: "", relays: [{ name: "B", server: "b:4433", fingerprint: "" }] };
+  store.configureServers(app, cfg);
+  assert.equal(opens, 0, "还没选择就不连接");
+  a.status({ state: "connected" });
+  const first = h.create("desktop", selectedRelay(store.get()));
+  await first.start();
+  store.add(first);
+  store.patchDraft({ code: "123456", pairing: "987654" });
+  store.selectServer("b:4433");
+  assert.equal(store.get().draft.pairing, "");
+  assert.equal(store.get().draft.code, "");
+  assert.equal(visibleRelay(store.get()).link, a);
+  b.status({ state: "connected" });
+  const second = h.create("desktop", selectedRelay(store.get()));
+  await second.start();
+  store.add(second);
+  assert.equal(first.sid, second.sid);
+  assert.equal(first.code, second.code);
+  store.selectServer("a:4433");
+  assert.equal(visibleRelay(store.get()).link, b);
+  second.setClipboardSync(false);
+  assert.equal(b.sent.at(-1).cmd, "clipboardSync");
+  assert.equal(a.sent.some((m) => m.cmd === "clipboardSync"), false);
+  b.status({ state: "disconnected", reason: { kind: "serverLost" } });
+  assert.equal(selectedRelay(store.get()).status.state, "connected");
+  assert.equal(visibleRelay(store.get()).problem.kind, "serverLost");
+  first.state = second.state = "waiting";
+  b.online(123456);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([a.connects, b.connects], [1, 2]);
+  second.state = "reconnecting";
+  second.closedReason = { kind: "serverLost" };
+  b.status({ state: "connected" });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual([a.connects, b.connects], [1, 3]);
+  store.selectServer("b:4433");
+  assert.equal(opens, 1);
+  store.selectServer("a:4433");
+  assert.equal(b.disposed, false);
+  store.remove(second.id);
+  assert.equal(b.disposed, true);
+  assert.equal(a.disposed, false);
+  assert.equal(a.sent.some((m) => m.cmd === "disconnect"), false);
+  store.remove(first.id);
+  assert.deepEqual(plain(store.get().recent.map((r: any) => r.server)), ["a:4433", "b:4433"]);
+  store.configureServers(app, { ...cfg, relays: [] });
+  assert.equal(store.get().recent.length, 1, "移除服务器后不能把它的最近连接转给主服务器");
+});
+
+test("控制台最小化时暂停视频，不切换前台会话；恢复到总览时恢复各自画质并要关键帧", () => {
+  const { store } = storeHarness();
   const a = sessionHarness(), b = sessionHarness();
   const settings = Object.freeze({ fps: 120, bitrateKbps: 10000, maxShort: 0, adaptive: true, codec: "h265" });
   const background = { ...settings, fps: 5, bitrateKbps: 417 };
@@ -809,7 +1022,7 @@ test("游戏模式：连接选项里就让对方把光标画进画面；换了�
   const s = h.session;
   // 保存的画质里就算带着（之前存的、Rust 那边读回来的）也不算数：只看鼠标模式
   const settings = { fps: 60, bitrateKbps: 8000, maxShort: 1080, adaptive: true, codec: "h265", drawCursor: false };
-  const input: any = { mode: "game", relative: true, reset() {} };
+  const input: any = { ...s.input, mode: "game", relative: true };
   Object.assign(s, { settings, input });
   await s.start();
   assert.equal(opts.settings.drawCursor, true);
@@ -824,8 +1037,7 @@ test("游戏模式：连接选项里就让对方把光标画进画面；换了�
   assert.equal("drawCursor" in sent[0][2], false);
 
   // 本机指针：游戏模式锁定着不显示，放开了（没锁定）显示普通的指针，好去点画面
-  const style: any = {};
-  Object.assign(s, { screen: { style } });
+  const style = s.screen.style;
   input.mode = "game";
   s.refreshCursor();
   assert.equal(style.cursor, "none");
@@ -963,9 +1175,9 @@ test("光标画在画面里（对方拖动、缩放窗口）：默认照样显�
   const h = sessionHarness();
   const s = h.session;
   h.store.localCursor = true;
-  const style: any = {};
+  const style = s.screen.style;
   const hidden: boolean[] = [];
-  Object.assign(s, { screen: { style }, input: { relative: false, setRemoteCursorHidden(h: boolean) { hidden.push(h); } } });
+  Object.assign(s.input, { relative: false, setRemoteCursorHidden(h: boolean) { hidden.push(h); } });
   const push = (flags: number) => {
     const b = new Uint8Array(media.HEADER_LEN);
     b[0] = media.CURSOR;
@@ -985,6 +1197,43 @@ test("光标画在画面里（对方拖动、缩放窗口）：默认照样显�
   push(1 | 8);
   assert.equal(style.cursor, "none");
   assert.deepEqual(hidden, [false, false, false, false], "一直没有改发相对移动");
+});
+
+test("软件光标只替换自动和桌面模式的本机指针，主窗口和独立窗口一起生效，不要求对方画光标", () => {
+  const { session: s, store, calls } = sessionHarness();
+  const rendered: any[] = [];
+  const input = (name: string) => ({
+    mode: "auto", relative: false,
+    cursor: { set(shape: string, software: boolean) { rendered.push([name, shape, software]); } },
+  });
+  Object.assign(s, { input: input("main"), hostPlatform: "mac", cursorVisible: true });
+  s.popouts.set("B", { input: input("B") });
+  const check = (shape: string, software: boolean) => {
+    s.refreshCursor();
+    assert.deepEqual(rendered.splice(0), [["main", shape, software], ["B", shape, software]]);
+  };
+  check("default", false);
+  store.softwareCursor = true;
+  check("default", true);
+  assert.equal(s.effectiveSettings().drawCursor, undefined);
+  s.cursorInFrame = true;
+  store.localCursor = false;
+  check("none", true);
+  store.localCursor = true;
+  check("default", true);
+  s.cursorVisible = false;
+  for (const i of s.inputs) i.relative = true;
+  check("none", true);
+  for (const i of s.inputs) { i.mode = "desktop"; i.relative = false; }
+  check("default", true);
+  for (const i of s.inputs) i.mode = "game";
+  check("default", false);
+  for (const i of s.inputs) i.relative = true;
+  check("none", false);
+  assert.equal(s.effectiveSettings().drawCursor, true);
+  s.mode = "viewOnly";
+  check("default", false);
+  assert.deepEqual(calls, []);
 });
 
 test("手柄：对方说了能不能接、正在查看并可以操作时才交给这个会话；能接时发，接不了时按下按钮说一声为什么；震动交给手柄", () => {
@@ -1342,6 +1591,35 @@ test("stale completion cannot finish a newer attempt", () => {
   assert.equal(attempt.attempting, true);
   attempt.finish(current);
   assert.equal(attempt.attempting, false);
+});
+
+test("关闭声音采集失败提示后切回标签不再弹出；声音菜单、其他问题和新会话仍然正常", () => {
+  const h = sessionHarness();
+  const a = h.create("desktop");
+  const b = h.create("desktop");
+  a.sid = 7;
+  b.sid = 8;
+  const failed = (s: typeof a, detail: string) => s.onEvent({ type: "notice", notice: { kind: "audioFailed", detail } });
+  a.setForeground(true);
+  failed(a, "no output");
+  assert.equal(a.notice.kind, "audioFailed");
+  a.dismissNotice();
+  a.setForeground(false);
+  assert.equal(a.audioError, null);
+  b.setForeground(true);
+  failed(b, "no output");
+  assert.equal(b.notice.kind, "audioFailed");
+  b.setForeground(false);
+  a.setForeground(true);
+  failed(a, "no output");
+  assert.equal(a.notice, null);
+  assert.equal(a.audioError, "no output");
+  a.onEvent({ type: "notice", notice: { kind: "captureFailed", detail: "no screen" } });
+  failed(a, "device busy");
+  assert.equal(a.audioError, "device busy");
+  a.onEvent({ type: "notice", notice: { kind: "audioRecovered" } });
+  assert.equal(a.audioError, null);
+  assert.equal(a.notice.kind, "captureFailed");
 });
 
 test("对方 Mac 走 Wi-Fi 的提示：不盖住别的提示，撤下时只撤自己，关掉过就不再提示", () => {

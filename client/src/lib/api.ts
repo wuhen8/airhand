@@ -162,8 +162,17 @@ export interface AppInfo {
   configPath?: string | null;
 }
 
+/** 只用于出站连接的附加服务器。名字可改，设备和信任记录按地址区分。 */
+export interface Relay {
+  name: string;
+  server: string;
+  fingerprint: string;
+  remembered?: string | null;
+}
+
 /** 中转服务器的设置（桌面版，与 Rust 的 config::ServerConfig 对应） */
 export interface ServerConfig {
+  relays: Relay[];
   /** 现在用的服务器地址 host:port */
   server: string;
   /** 固定的证书指纹（64 位小写十六进制）；"" = 不固定，第一次连接时记住服务器的证书 */
@@ -229,6 +238,8 @@ export interface HostState {
   autostart: { on: boolean; enabled: boolean; note: "notInstalled" | "needsApproval" | null } | null;
   lockOnEnd: boolean | null;
   remoteTerminal: boolean | null;
+  /** 本机强制仅观看；旧版服务未提供此设置。 */
+  viewOnly: boolean | null;
   waylandMode?: "portal" | "remember" | "wlr" | null;
   terminals: LocalTerminal[];
   /** Windows 装了虚拟显示器时："" 自动选，"default" 由驱动选，其他值是显卡的 DXGI 名称 */
@@ -264,6 +275,7 @@ export type HostAction =
   | { cmd: "forgetPaired" }
   | { cmd: "setLockOnEnd"; on: boolean }
   | { cmd: "setRemoteTerminal"; on: boolean }
+  | { cmd: "setViewOnly"; on: boolean }
   | { cmd: "setWaylandMode"; mode: NonNullable<HostState["waylandMode"]> }
   | { cmd: "endTerminal"; number: number }
   | { cmd: "setVirtualDisplayGpu"; gpu: string }
@@ -296,6 +308,8 @@ export interface ServerSettings {
    * 会话自己重试。返回换好之后的设置
    */
   set(server: string, fingerprint: string): Promise<ServerConfig>;
+  setRelays(relays: Relay[]): Promise<ServerConfig>;
+  open(server: string): SessionLink & { dispose(): void };
 }
 
 /** 更新通道（与 Rust 的 update::Channel 对应）：正式版（默认）/ 也升级到预发布版（-rc.N） */
@@ -350,6 +364,7 @@ export interface Updates {
 
 /** "我的设备"里的一台：连接过的电脑（与 Rust 端 devices::Device 对应，保存在 config.toml 的 [[device]] 里） */
 export interface SavedDevice {
+  server: string;
   /** 6 位控制码 */
   code: string;
   /** 用户起的名字，null 表示用对方的设备名 */
@@ -403,11 +418,27 @@ export interface VirtualDisplayStatus extends ExtensionResolution {
   scale: number;
 }
 
+export type RoutePolicy = "auto" | "preferDirect" | "relayOnly";
+
+/** 不把候选地址、端口或指纹送到界面。observed 是中转实际观测到的地址族位图。 */
+export interface RouteStats {
+  policy: RoutePolicy;
+  state: "waiting" | "punching" | "punchFailed" | "handshakeFailed" | "measuring" | "relayFaster"
+    | "direct" | "lost" | "relayOnly" | "noAnswer" | "unavailable" | "standby";
+  round: number;
+  localObserved: number | null;
+  peerObserved: number | null;
+  family: 4 | 6 | null;
+  relayMs: number | null;
+  directMs: number | null;
+}
+
 /**
  * 怎样连这台电脑（除了控制码），开始时的画质和声音。与 Rust 的 airhand_link::controller::ConnectOptions 对应，
  * 三种界面的 connect 都是这些字段加上控制码
  */
 export interface ConnectOptions {
+  route?: RoutePolicy;
   /** 重连凭证：之前连上时得到的，第一次连接时为 null */
   resume: ResumeToken | null;
   /** 之前记下的对方公钥：只认它（对不上是 hostKeyChanged） */
@@ -425,7 +456,7 @@ export interface ConnectOptions {
   /** 终端会话（见 terminal.ts）：对方不传画面和声音，只开终端；不带是桌面会话 */
   terminal?: boolean;
   application?: boolean;
-  /** 仅观看：从握手开始就不接受任何远程操作。 */
+  /** 以仅观看开始，可在支持切换的会话中更改。 */
   viewOnly?: boolean;
   /** 独立扩展屏：目标屏幕像素数，不是视频画质上限。 */
   extension?: ExtensionResolution;
@@ -558,6 +589,7 @@ export type SessionEvent =
       frames: number;
       /** 被控端当前是否选用直连传输画面和声音，静止画面也会更新 */
       direct: boolean;
+      route?: RouteStats;
     }
   /** 第 stream 路画面的编码器 */
   | { type: "encoder"; stream: number; codec: Codec; name: string; hardware: boolean; width: number; height: number }
@@ -567,6 +599,7 @@ export type SessionEvent =
   /** 被控端能不能接本机的麦克风：会话开始时一次，之后有变化再来；对方的版本旧时没有。detail：出错时的技术信息 */
   | { type: "mic"; state: MicState; detail: string | null }
   | { type: "hostMute"; on: boolean; failed: boolean }
+  | { type: "viewOnly"; on: boolean; locked: boolean }
   | { type: "virtualDisplay"; status: VirtualDisplayStatus | null }
   /** 被控端的防窥模式：会话开始时一次，之后有变化再来；对方不支持（Linux、手机、版本旧）时没有。detail：没能打开的原因 */
   | { type: "privacy"; state: PrivacyState; detail: string | null }
@@ -644,6 +677,7 @@ export type Command =
   /** 开启 / 关闭被控端的声音 */
   | { cmd: "audio"; sid: number; enabled: boolean }
   | { cmd: "hostMute"; sid: number; on: boolean }
+  | { cmd: "viewOnly"; sid: number; on: boolean }
   | { cmd: "orientExtension"; sid: number; landscape: boolean }
   | { cmd: "virtualDisplay"; sid: number; settings: VirtualDisplaySettings }
   /** 打开 / 关闭本机的麦克风（打开之后 Worker 把编好的声音包发给控制端服务，见 media.ts 的 micMessage） */
@@ -679,6 +713,16 @@ export interface PopoutFrames {
   close(label: string): Promise<void>;
 }
 
+/** sid、画面通道和文件请求编号都只在这一条连接内唯一。 */
+export type SessionLink = Pick<Backend,
+  "view" | "connect" | "command" | "offerFiles" | "remoteList" | "remoteRead" | "remoteClose"
+  | "serverStatus" | "onServerStatus" | "onHostOnline">;
+
+export interface SessionTarget {
+  server: string;
+  link: SessionLink;
+}
+
 /** 控制台与控制端服务之间的通道。会话的部分两种运行方式共用（console.ts 的 ConsoleLink） */
 export interface Backend {
   /** desktop = 桌面版（Tauri 窗口）；web = 网页版（浏览器） */
@@ -710,6 +754,8 @@ export interface Backend {
   setLanguage(lang: Lang): Promise<void>;
   /** 记下选的外观（桌面版：config.toml，窗口本身也跟着换；网页版：localStorage）。界面由 theme.ts 切换 */
   setTheme(theme: ThemePref): Promise<void>;
+  /** 桌面版在 config.toml 里记住软件光标开关；网页版由 store 写入浏览器存储。 */
+  saveSoftwareCursor?(on: boolean): Promise<void>;
   /** 语言被切换（包括在托盘菜单里切换） */
   onLangChanged(cb: (lang: Lang) => void): () => void;
   /** 让窗口全屏（桌面版；网页版只有网页全屏，什么也不做） */

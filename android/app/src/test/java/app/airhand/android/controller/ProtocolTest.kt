@@ -7,6 +7,8 @@ import app.airhand.android.core.ExtensionResolution
 import app.airhand.android.core.OsKind
 import app.airhand.android.core.PrivacyState
 import app.airhand.android.core.Quality
+import app.airhand.android.core.RoutePolicy
+import app.airhand.android.core.RouteStats
 import app.airhand.android.core.SystemAction
 import app.airhand.android.data.SavedDevice
 import org.json.JSONArray
@@ -122,6 +124,7 @@ class ProtocolTest {
         assertSame(want["display"], Commands.display(3, 1))
         assertSame(want["audio"], Commands.audio(3, true))
         assertSame(want["hostMute"], Commands.hostMute(3, true))
+        assertSame(want["viewOnly"], Commands.viewOnly(3, true))
         assertSame(want["clipboard"], Commands.clipboard(3, "hi"))
         assertSame(want["privacy"], Commands.privacy(3, true))
         assertSame(want["extend"], Commands.extend(3, true))
@@ -146,7 +149,7 @@ class ProtocolTest {
         assertEquals(
             setOf("ack", "application", "clipboardSync", "clipboardCleared", "mic", "view"),
             want.keys - setOf(
-                "input", "settings", "keyframe", "display", "audio", "hostMute", "clipboard", "privacy", "extend", "orientExtension", "virtualDisplay", "disconnect",
+                "input", "settings", "keyframe", "display", "audio", "hostMute", "viewOnly", "clipboard", "privacy", "extend", "orientExtension", "virtualDisplay", "disconnect",
                 "terminalOpen", "terminalInput", "terminalResize", "terminalAck", "terminalClose",
             ),
         )
@@ -190,6 +193,11 @@ class ProtocolTest {
     fun terminalConnectOption() {
         val q = Quality(30, 4000, 1080, true, Codec.H264)
         assertTrue(Commands.connect("123456", null, q, terminal = true).getBoolean("terminal"))
+        assertEquals("relayOnly", Commands.connect("123456", null, q, terminal = true, route = RoutePolicy.RELAY_ONLY).getString("route"))
+        assertEquals("preferDirect", Commands.connect("123456", null, q, route = RoutePolicy.PREFER_DIRECT).getString("route"))
+        val diagnostic = RouteStats.parse(JSONObject("""{"state":"relayFaster","directMs":14.5,"relayMs":6,"family":6}"""))
+        assertEquals(RouteStats("relayFaster", 14.5, 6.0, 6), diagnostic)
+        assertNull(RouteStats.parse(JSONObject()).directMs)
         assertFalse(Commands.connect("123456", null, q).has("terminal"))
         val viewer = Commands.connect("123456", null, q, viewOnly = true)
         assertTrue(viewer.getBoolean("viewOnly"))

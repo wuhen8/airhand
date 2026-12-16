@@ -18,12 +18,14 @@ The UI follows the system language (Chinese / English), dark theme.
 - **Pairing code**: the first connection to a device asks for the 6-digit pairing code it shows; afterwards it remembers this iPhone / iPad. If its identity changed (reinstalled, or impersonated) you pair again
 - **My devices**: devices you connected to are saved — one tap to connect. Offline devices show “Offline · connects when it's back” and open automatically when they come online. Long-press to rename, copy the code, or delete (with undo)
 - **Links**: `airhand://connect/123456?pairing=654321` connects with one tap (`pairing` is optional)
-- **View only**: tap this before entering or pasting a code or tapping a saved device. Watch and listen, adjust quality or switch displays without sending input or syncing the clipboard. The app remembers your choice. To interact again, tap **Control** before connecting
+- **View only**: choose this before connecting, or toggle it in the session menu. Watch and listen, adjust quality or switch displays without sending input or syncing the clipboard. You can't resume control if the host allows viewing only or is an iPhone or iPad.
 - **Terminal**: select this before entering a code, or tap the terminal icon next to a saved device to open a command line without streaming the screen. The filled button shows what a completed code opens. See [Remote terminal](usage.md#remote-terminal) for the key bar, gestures and copying
 - **[Extend display](usage.md#wireless-second-display)**: use native pixels, scaled landscape or portrait presets, or a custom width and height. Under **Second display orientation** in the session menu, switch between landscape and portrait or select **Auto-rotate**.
 - The remote screen is full-screen. The **menu button** snaps to the left or right edge when you finish dragging it and shrinks to a thin line after a short pause. Hover over the line to expand it. Tap the button or line to open the menu, or drag either to move it
+- Tap **×** at the top right to close just the menu, even in landscape. **Home** keeps the session connected; tap its card to return. **Disconnect** ends the remote desktop session without another prompt.
+- Tap **Safety code** for an illustrated guide. This is not a password. Compare all six digits with the other device in person or by phone. Disconnect immediately if they differ.
 - The menu shows the remote's name, codec, frame rate, latency, bitrate, direct or relayed path and safety code at the top; then keyboard, sound, microphone, input mode, lock mouse, fit screen, rotate (iPhone), send files, gestures, home, disconnect; and pages for shortcuts, quality (presets, codec, A/V sync), clipboard, displays (switch monitors), privacy mode (when the remote is Windows or a Mac) and game controls
-- Outside **Extend display**, iPhone follows the remote's orientation (landscape for computers), and the menu can rotate it; iPad rotates freely
+- In a regular session, iPhone follows the remote screen by default. Choose **Settings → Remote control → Screen orientation → Follow iPhone** to use the phone's orientation and system rotation lock instead. **Rotate** in the menu overrides this temporarily. Disconnecting or going home releases the session's orientation lock. iPad still rotates freely.
 
 ### Gestures
 

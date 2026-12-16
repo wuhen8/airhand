@@ -78,6 +78,12 @@ const updates: Updates = {
 const serverSettings: ServerSettings = {
   get: () => invoke<ServerConfig>("server_config"),
   set: (server, fingerprint) => invoke<ServerConfig>("set_server_config", { server, fingerprint }),
+  setRelays: (relays) => invoke<ServerConfig>("set_relays", { relays }),
+  open: (server) => new ConsoleLink(async () => {
+    const url = new URL(await invoke<string>("console_url"));
+    url.searchParams.set("relay", server);
+    return url.href;
+  }),
 };
 
 /** 本机的被控端（见 src-tauri/src/status.rs 的 HostView、lib.rs 的 Action）：状态由 Rust 维护，托盘菜单里的操作也会发 host-changed */
@@ -119,6 +125,14 @@ class DesktopConsole extends ConsoleLink implements Backend {
 
   setTheme(theme: ThemePref) {
     return invoke<void>("set_theme", { theme });
+  }
+
+  // 快速连续切换时，不能让前一次的异步写入覆盖最后的选择。
+  private cursorSave = Promise.resolve();
+  saveSoftwareCursor(on: boolean) {
+    const save = this.cursorSave.then(() => invoke<void>("set_software_cursor", { on }));
+    this.cursorSave = save.catch(() => {});
+    return save;
   }
 
   onLangChanged(cb: (lang: Lang) => void) {
